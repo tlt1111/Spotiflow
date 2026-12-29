@@ -177,6 +177,13 @@ mod zero_transport {
             pipe.input.flush().await?;
             pipe.output.read_line(&mut reply).await
         }).await.map_err(failed)?.map_err(failed)?;
+        // The pinned helper emits a single-key JSON envelope on success.
+        // Leave decoding to the typed caller, and release the pipe immediately.
+        if let Some(data) = reply.trim_end().strip_prefix(r#"{"data":"#).and_then(|s| s.strip_suffix('}')) {
+            *slot = Some(pipe);
+            drop(slot);
+            return Ok(data.to_owned());
+        }
         let result:Value = serde_json::from_str(&reply).map_err(failed)?;
         *slot=Some(pipe);
         if let Some(data)=result.get("data") {return Ok(data.to_string())}
@@ -234,7 +241,7 @@ pub async fn zero_serve() -> anyhow::Result<()> {
                 return json!({"error":"Spotatui and the selected Spotifast account differ.","code":409});
             }
             match Box::pin(run(&live, route, &query, body.as_ref())).await {
-                Ok(data) => json!({"data":data}),
+                Ok(data) => Value::Object(serde_json::Map::from_iter([("data".to_owned(),data)])),
                 Err(e) => {
                     let code = e.downcast_ref::<SpotifyApiError>().map(|x|x.status.as_u16()).unwrap_or(502);
                     json!({"error":"Spotatui session request failed.","code":code})
@@ -343,6 +350,63 @@ s=s[:start]+'''    fn check_for_updates(&mut self, manual: bool) {
             Err(_) => self.toast("Could not launch Spotiflow updater".to_string()),
         }'''+s[end:]
 p.write_text(s)
+p=P("src/theme.rs")
+s=p.read_text()
+i=s.index("/// An animated busy indicator:")
+j=s.index("\n}",s.index("pub fn spinner(",i))
+s=s[:i]+'''/// A time-based arc for visible, focused controls.
+pub fn spinner(ui: &mut egui::Ui, size: f32, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let (focused, time) = ui.ctx().input(|i| (i.focused, i.time));
+        let moving = focused && !crate::motion::reduced(ui.ctx());
+        let phase = if moving {
+            repaint_after(ui.ctx(), std::time::Duration::from_micros(16_667));
+            (time * 1.15).fract() as f32 * std::f32::consts::TAU
+        } else { 0.0 };
+        let width = (size * 0.12).clamp(1.5, 3.5);
+        let radius = ((size - width) * 0.5).max(0.0);
+        let points = (0..=32).map(|n| {
+            let a = phase + n as f32 * (4.8 / 32.0);
+            rect.center() + Vec2::new(a.cos(), a.sin()) * radius
+        }).collect();
+        ui.painter().add(egui::Shape::line(points, Stroke::new(width, color)));
+    }
+    response'''+s[j:]
+i=s.index("    /// Both spinners,")
+j=s.index("        let spinners:",i)
+s=s[:i]+'''    #[test]
+    fn zero_session_routes_spinner_cadence() {
+'''+s[j:]
+s=replace(s,'(19..=23).contains(&frames)', '(105..=135).contains(&frames)')
+i=s.index("            // Once settled, the indicator")
+j=s.index("\n        }\n    }",i)
+p.write_text(s[:i]+s[j:])
+p=P("src/ui/home.rs")
+s=p.read_text()
+for field,kind in [('made_for_you','Playlist'),('new_releases','Album'),('top_mixes','Playlist'),('recently_played','PlayHistory'),('top_artists','Artist'),('top_tracks','Track'),('recommendations','Track')]:
+    sig=f'fn {field}(app: &mut App, ui: &mut egui::Ui) {{'
+    i=s.index(sig)
+    j=s.index('\n}',i)
+    body=s[i+len(sig):j]
+    if field in ('made_for_you','new_releases'):
+        body=body.replace('&app.home.'+field,'source').replace('playlists.clone()', 'playlists.as_slice()').replace('albums.clone()', 'albums.as_slice()').replace('Vec::new()', '&[][..]').replace('in &albums','in albums').replace(', &playlists)',', playlists)')
+    elif field=='top_mixes':
+        body=replace(body,'app\n        .home\n        .top_mixes','source').replace('.cloned()','').replace(', &playlists)',', playlists)')
+    else:
+        body=replace(body,'app.home.'+field+'.clone()', 'source').replace('in &artists','in artists').replace('seen.insert(id.clone())','seen.insert(id.as_str())').replace('&message,','message,')
+    s=s[:i]+sig+f'''
+    // Draw against borrowed data. Return the original allocation before
+    // deferred actions run, including when the shelf is empty or loading.
+    let source = std::mem::replace(&mut app.home.{field}, Loadable::NotLoaded);
+    draw_{field}(app, ui, &source);
+    app.home.{field} = source;
+}}
+
+fn draw_{field}(app: &mut App, ui: &mut egui::Ui, source: &Loadable<Vec<crate::api::models::{kind}>>) {{'''+body+s[j:]
+s=replace(s,'    tracks: Loadable<Vec<crate::api::models::Track>>,','    tracks: &Loadable<Vec<crate::api::models::Track>>,')
+p.write_text(s)
+
 p=P("src/updates.rs")
 s=p.read_text()
 i=s.index("pub fn install_kept(")
