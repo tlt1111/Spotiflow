@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 mode=${1:-install}
-case "$mode" in install|auto|manual|check|rollback) ;; *) exit 2;; esac
+case "$mode" in install|rebuild|auto|manual|check|rollback) ;; *) exit 2;; esac
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 state="$HOME/Developer/Spotiflow"
 logs="$HOME/Library/Logs/Spotiflow"
@@ -21,7 +21,7 @@ finish(){
   fi
 }
 trap finish EXIT
-if [[ "$mode" == install || "$mode" == rollback ]]; then exec > >(tee "$log") 2>&1; else exec >>"$log" 2>&1; fi
+if [[ "$mode" == install || "$mode" == rebuild || "$mode" == rollback ]]; then exec > >(tee "$log") 2>&1; else exec >>"$log" 2>&1; fi
 echo "Spotiflow $mode $(date)"
 swap(){
 python3 - "$1" "$2" <<'PY'
@@ -44,7 +44,10 @@ if [[ "$mode" == install && -e "$dest" ]]; then
   echo "Spotiflow is already installed. Use manual to check for updates."
   exit 0
 fi
-if [[ "$mode" != install ]]; then
+if [[ "$mode" == rebuild ]]; then
+  version=$(cat "$dest/Contents/Resources/flow-version")
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+elif [[ "$mode" != install ]]; then
   current=$(cat "$dest/Contents/Resources/flow-version")
   version=$(curl --max-time 25 -fsSL https://api.github.com/repos/crmne/spotifast/releases/latest | python3 -c 'import json,sys,re
 r=json.load(sys.stdin)
@@ -303,6 +306,24 @@ async fn main() -> anyhow::Result<()> {
 
 p=P('src/app.rs')
 s=p.read_text()
+s=replace(s, '        } else if !self.soloist_waiting()\n            || self.soloist_settled', '''        } else if !self.soloist_waiting()
+            || (self.is_connected() && self.user.is_some()
+                && self.soloist_onboarding == crate::settings::SoloistOnboarding::Complete)
+            || self.soloist_settled''')
+anchor='    fn listening_on_soloist(name: &str) -> (egui::Context, App) {'
+s=replace(s,anchor,'''    #[test]
+    fn zero_session_routes_browse_during_startup() {
+        let (_, mut app) = listening_on_soloist("flow-start");
+        app.soloist_device_id = None;
+        app.soloist_settled = false;
+        app.soloist_status = crate::soloist::Status::Starting;
+        assert!(app.soloist_waiting());
+        assert_eq!(app.soloist_view(), SoloistView::App);
+        assert!(app.soloist_recovering());
+        app.backend.shutdown();
+    }
+
+'''+anchor)
 start=s.index('    fn check_for_updates(&mut self, manual: bool) {')
 end=s.index('\n    }',start)
 assert 'Command::CheckForUpdates' in s[start:end]
