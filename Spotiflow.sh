@@ -140,7 +140,59 @@ mod zero_transport {
         input: ChildStdin,
         output: BufReader<ChildStdout>,
     }
-    static PIPE: tokio::sync::Mutex<Option<Pipe>> = tokio::sync::Mutex::const_new(None);
+    use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard};
+    struct Job {
+        lane: usize,
+        line: Vec<u8>,
+        answer: oneshot::Sender<String>,
+        // Keep a cancelled request's slot until its response has drained.
+        _guard: MutexGuard<'static, ()>,
+        deadline: tokio::time::Instant,
+    }
+    static PIPE: Mutex<Option<mpsc::Sender<Job>>> = Mutex::const_new(None);
+    static LANES: [Mutex<()>; 2] = [Mutex::const_new(()), Mutex::const_new(())];
+    fn route_lane(path: &str) -> usize {
+        match path {
+            "/me" | "/me/player" | "/me/player/devices" | "/me/player/play" |
+            "/me/player/pause" | "/me/player/next" | "/me/player/previous" |
+            "/me/player/seek" | "/me/player/shuffle" | "/me/player/repeat" |
+            "/me/player/volume" | "/me/player/queue" => 0,
+            _ => 1,
+        }
+    }
+
+    // One outstanding command per lane. No retries for uncertain writes.
+    async fn serve(mut pipe: Pipe, mut rx: mpsc::Receiver<Job>) -> std::io::Result<()> {
+        let mut replies = pipe.output.lines();
+        let mut pending: [Option<Job>;2] = [None,None];
+        loop {
+            let next = pending.iter().flatten().map(|j| j.deadline).min();
+            tokio::select! {
+                _ = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => break,
+                job = rx.recv() => {
+                    let Some(job) = job else {break};
+                    if job.answer.is_closed() {continue}
+                    let lane = job.lane;
+                    if pending[lane].is_some() {break}
+                    tokio::time::timeout_at(job.deadline, async {
+                        pipe.input.write_all(&job.line).await?;
+                        pipe.input.flush().await
+                    }).await.map_err(|_|std::io::ErrorKind::TimedOut)??;
+                    pending[lane]=Some(job);
+                }
+                reply = replies.next_line() => {
+                    let Some(mut line) = reply? else {break};
+                    let lane = match line.as_bytes().first() {
+                        Some(b'0') => 0, Some(b'1') => 1, _ => break,
+                    };
+                    let Some(job) = pending[lane].take() else {break};
+                    line.remove(0);
+                    let _ = job.answer.send(line);
+                }
+            }
+        }
+        Ok(())
+    }
     fn failed(_: impl std::fmt::Display) -> ApiError {
         ApiError::Network("Local Spotatui helper failed. No Web API fallback.".into())
     }
@@ -165,27 +217,36 @@ mod zero_transport {
     }
     pub(super) async fn call(verb:&str,path:&str,query:&[(&str,String)],body:Option<&Value>) -> Result<String> {
         validate(path)?;
-        let mut line = serde_json::to_vec(&(verb,path,query,body)).map_err(failed)?;
+        let lane = route_lane(path);
+        let began = std::time::Instant::now();
+        let guard = LANES[lane].lock().await;
+        let queued = began.elapsed();
+        let mut line = vec![b'0'+lane as u8];
+        serde_json::to_writer(&mut line,&(verb,path,query,body)).map_err(failed)?;
         line.push(b'\n');
-        let mut slot = PIPE.lock().await;
-        // Own the child until the reply is complete. Cancellation discards the
-        // pipe, so a delayed response cannot satisfy a later request.
-        let mut pipe = match slot.take() {Some(p)=>p,None=>start()?};
-        let mut reply = String::new();
-        tokio::time::timeout(std::time::Duration::from_secs(50),async {
-            pipe.input.write_all(&line).await?;
-            pipe.input.flush().await?;
-            pipe.output.read_line(&mut reply).await
-        }).await.map_err(failed)?.map_err(failed)?;
+        let (answer, response) = oneshot::channel();
+        let deadline = tokio::time::Instant::now()+std::time::Duration::from_secs(50);
+        {
+            let mut slot = PIPE.lock().await;
+            if slot.as_ref().is_none_or(|tx|tx.is_closed()) {
+                let pipe = start()?;
+                let (tx,rx) = mpsc::channel(2);
+                tokio::spawn(async move {let _ = serve(pipe,rx).await;});
+                *slot=Some(tx);
+            }
+            slot.as_ref().unwrap().try_send(Job{lane,line,answer,_guard:guard,deadline})
+                .map_err(|_|failed("dispatch"))?;
+        }
+        let reply = tokio::time::timeout_at(deadline,response).await.map_err(failed)?.map_err(failed)?;
+        if path=="/me/player/play" && std::env::var_os("SPOTIFLOW_TIMING").is_some() {
+            eprintln!("Spotiflow play: queued {} ms, request {} ms",queued.as_millis(),began.elapsed().saturating_sub(queued).as_millis());
+        }
         // The pinned helper emits a single-key JSON envelope on success.
         // Leave decoding to the typed caller, and release the pipe immediately.
         if let Some(data) = reply.trim_end().strip_prefix(r#"{"data":"#).and_then(|s| s.strip_suffix('}')) {
-            *slot = Some(pipe);
-            drop(slot);
             return Ok(data.to_owned());
         }
         let result:Value = serde_json::from_str(&reply).map_err(failed)?;
-        *slot=Some(pipe);
         if let Some(data)=result.get("data") {return Ok(data.to_string())}
         Err(ApiError::Status {
             status:result["code"].as_u64().unwrap_or(502) as u16,
@@ -203,11 +264,21 @@ mod zero_transport {
     #[tokio::test]
     async fn zero_session_routes_typed() {
         if std::env::var_os("ZERO_TEST_HELPER").is_none() {return}
-        let me = call("GET","/me",&[],None).await.unwrap();
+        assert_ne!(route_lane("/me/player/play"),route_lane("/artists/x/albums"));
+        assert_eq!(route_lane("/me/player/play"),route_lane("/me/player/pause"));
+        let browse = LANES[1].lock().await;
+        let me = tokio::time::timeout(std::time::Duration::from_secs(52),call("GET","/me",&[],None)).await.unwrap().unwrap();
+        drop(browse);
         let user:super::User = serde_json::from_str(&me).expect("profile schema");
         assert!(!user.id.is_empty());
         let q=[("limit","2".to_owned()),("include_groups","album".to_owned())];
-        let page=call("GET","/artists/3fMbdgg4jU18AjLCKBhRSm/albums",&q,None).await.unwrap();
+        let (albums,profile) = tokio::join!(
+            call("GET","/artists/3fMbdgg4jU18AjLCKBhRSm/albums",&q,None),
+            call("GET","/me",&[],None)
+        );
+        let again:super::User=serde_json::from_str(&profile.unwrap()).unwrap();
+        assert_eq!(again.id,user.id);
+        let page=albums.unwrap();
         let parsed:super::Page<super::Album>=serde_json::from_str(&page).expect("album schema");
         assert!(!parsed.items.is_empty() && parsed.items.iter().all(|a| !a.id.is_empty() && a.album_group.as_deref()==Some("album")));
         let err=call("GET","/unsupported-test",&[],None).await.unwrap_err();
@@ -222,11 +293,25 @@ cat > "$work/helper.rs" <<'END_FILE'
 // A private stdin/stdout protocol. No network listener or developer token.
 pub async fn zero_serve() -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let mut output = tokio::io::stdout();
-    while let Some(line) = input.next_line().await? {
+    let output = tokio::sync::Mutex::new(tokio::io::stdout());
+    let (play, commands) = tokio::sync::mpsc::channel::<String>(1);
+    let (browse, reads) = tokio::sync::mpsc::channel::<String>(1);
+    let dispatch = async move {
+        let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Some(line) = input.next_line().await? {
+            let tx = match line.as_bytes().first() {
+                Some(b'0') => &play, Some(b'1') => &browse,
+                _ => anyhow::bail!("Invalid session lane"),
+            };
+            tx.send(line).await.map_err(|_|anyhow::anyhow!("Channel closed"))?;
+        }
+        Ok::<(),anyhow::Error>(())
+    };
+    async fn worker(mut jobs: tokio::sync::mpsc::Receiver<String>,
+                    output: &tokio::sync::Mutex<tokio::io::Stdout>) -> anyhow::Result<()> {
+    while let Some(line) = jobs.recv().await {
         type Request = (String, String, Vec<(String,String)>, Option<Value>);
-        let (verb, path, pairs, body): Request = serde_json::from_str(&line)?;
+        let (verb, path, pairs, body): Request = serde_json::from_str(&line[1..])?;
         let method = Method::from_bytes(verb.as_bytes())?;
         let query = pairs.iter().map(|(k,v)| (k.as_str(),v.clone())).collect::<Vec<_>>();
         let answer = async {
@@ -250,11 +335,16 @@ pub async fn zero_serve() -> anyhow::Result<()> {
         };
         let response = tokio::time::timeout(std::time::Duration::from_secs(45),answer)
             .await.unwrap_or_else(|_| json!({"error":"Spotify session timed out.","code":504}));
-        let mut bytes = serde_json::to_vec(&response)?;
+        let mut bytes = vec![line.as_bytes()[0]];
+        serde_json::to_writer(&mut bytes,&response)?;
+        let mut output = output.lock().await;
         bytes.push(b'\n');
         output.write_all(&bytes).await?;
         output.flush().await?;
     }
+    Ok(())
+    }
+    tokio::try_join!(dispatch,worker(commands,&output),worker(reads,&output))?;
     Ok(())
 }
 
