@@ -150,8 +150,9 @@ mod zero_transport {
         deadline: tokio::time::Instant,
     }
     static PIPE: Mutex<Option<mpsc::Sender<Job>>> = Mutex::const_new(None);
-    static LANES: [Mutex<()>; 2] = [Mutex::const_new(()), Mutex::const_new(())];
-    fn route_lane(path: &str) -> usize {
+    static LANES: [Mutex<()>; 3] = [Mutex::const_new(()), Mutex::const_new(()), Mutex::const_new(())];
+    fn route_lane(verb:&str, path: &str) -> usize {
+        if verb=="GET" && matches!(path,"/me"|"/me/player"|"/me/player/devices"|"/me/player/queue") {return 2;}
         match path {
             "/me" | "/me/player" | "/me/player/devices" | "/me/player/play" |
             "/me/player/pause" | "/me/player/next" | "/me/player/previous" |
@@ -164,7 +165,7 @@ mod zero_transport {
     // One outstanding command per lane. No retries for uncertain writes.
     async fn serve(mut pipe: Pipe, mut rx: mpsc::Receiver<Job>) -> std::io::Result<()> {
         let mut replies = pipe.output.lines();
-        let mut pending: [Option<Job>;2] = [None,None];
+        let mut pending: [Option<Job>;3] = [None,None,None];
         loop {
             let next = pending.iter().flatten().map(|j| j.deadline).min();
             tokio::select! {
@@ -183,7 +184,7 @@ mod zero_transport {
                 reply = replies.next_line() => {
                     let Some(mut line) = reply? else {break};
                     let lane = match line.as_bytes().first() {
-                        Some(b'0') => 0, Some(b'1') => 1, _ => break,
+                        Some(b'0') => 0, Some(b'1') => 1, Some(b'2') => 2, _ => break,
                     };
                     let Some(job) = pending[lane].take() else {break};
                     line.remove(0);
@@ -217,7 +218,7 @@ mod zero_transport {
     }
     pub(super) async fn call(verb:&str,path:&str,query:&[(&str,String)],body:Option<&Value>) -> Result<String> {
         validate(path)?;
-        let lane = route_lane(path);
+        let lane = route_lane(verb,path);
         let began = std::time::Instant::now();
         let guard = LANES[lane].lock().await;
         let queued = began.elapsed();
@@ -230,7 +231,7 @@ mod zero_transport {
             let mut slot = PIPE.lock().await;
             if slot.as_ref().is_none_or(|tx|tx.is_closed()) {
                 let pipe = start()?;
-                let (tx,rx) = mpsc::channel(2);
+                let (tx,rx) = mpsc::channel(3);
                 tokio::spawn(async move {let _ = serve(pipe,rx).await;});
                 *slot=Some(tx);
             }
@@ -264,8 +265,10 @@ mod zero_transport {
     #[tokio::test]
     async fn zero_session_routes_typed() {
         if std::env::var_os("ZERO_TEST_HELPER").is_none() {return}
-        assert_ne!(route_lane("/me/player/play"),route_lane("/artists/x/albums"));
-        assert_eq!(route_lane("/me/player/play"),route_lane("/me/player/pause"));
+        assert_ne!(route_lane("GET","/me/player"),route_lane("PUT","/me/player/play"));
+        assert_ne!(route_lane("GET","/me/player/queue"),route_lane("POST","/me/player/queue"));
+        assert_ne!(route_lane("PUT","/me/player/play"),route_lane("GET","/artists/x/albums"));
+        assert_eq!(route_lane("PUT","/me/player/play"),route_lane("PUT","/me/player/pause"));
         let browse = LANES[1].lock().await;
         let me = tokio::time::timeout(std::time::Duration::from_secs(52),call("GET","/me",&[],None)).await.unwrap().unwrap();
         drop(browse);
@@ -295,12 +298,13 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let output = tokio::sync::Mutex::new(tokio::io::stdout());
     let (play, commands) = tokio::sync::mpsc::channel::<String>(1);
+    let (poll, states) = tokio::sync::mpsc::channel::<String>(1);
     let (browse, reads) = tokio::sync::mpsc::channel::<String>(1);
     let dispatch = async move {
         let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
         while let Some(line) = input.next_line().await? {
             let tx = match line.as_bytes().first() {
-                Some(b'0') => &play, Some(b'1') => &browse,
+                Some(b'0') => &play, Some(b'1') => &browse, Some(b'2') => &poll,
                 _ => anyhow::bail!("Invalid session lane"),
             };
             tx.send(line).await.map_err(|_|anyhow::anyhow!("Channel closed"))?;
@@ -325,6 +329,12 @@ pub async fn zero_serve() -> anyhow::Result<()> {
             if live.username() != include_str!("zero-account.txt").trim() {
                 return json!({"error":"Spotatui and the selected Spotifast account differ.","code":409});
             }
+            if method == Method::GET && path == "/me" {
+                // Register once in parallel with the optional profile fetch.
+                // The observer's OnceCell also handles a simultaneous first play.
+                let session = live.clone();
+                tokio::spawn(async move { let _ = session.observer().await; });
+            }
             match Box::pin(run(&live, route, &query, body.as_ref())).await {
                 Ok(data) => Value::Object(serde_json::Map::from_iter([("data".to_owned(),data)])),
                 Err(e) => {
@@ -344,7 +354,7 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     }
     Ok(())
     }
-    tokio::try_join!(dispatch,worker(commands,&output),worker(reads,&output))?;
+    tokio::try_join!(dispatch,worker(commands,&output),worker(reads,&output),worker(states,&output))?;
     Ok(())
 }
 
@@ -409,6 +419,20 @@ s=replace(s, '        } else if !self.soloist_waiting()\n            || self.sol
             || self.soloist_settled''')
 anchor='    fn listening_on_soloist(name: &str) -> (egui::Context, App) {'
 s=replace(s,anchor,'''    #[test]
+    fn zero_session_routes_feedback_delay() {
+        let (ctx, mut app) = listening_on_soloist("flow-wait");
+        let key = "spotify:track:test";
+        app.set_play_pending(vec![key.to_owned()]);
+        assert!(app.play_pending(key));
+        assert!(!app.flow_show_wait(&ctx));
+        app.pending_play_at = Some(Instant::now() - Duration::from_millis(950));
+        assert!(app.flow_show_wait(&ctx));
+        app.clear_play_pending();
+        assert!(!app.play_pending(key));
+        app.backend.shutdown();
+    }
+
+    #[test]
     fn zero_session_routes_browse_during_startup() {
         let (_, mut app) = listening_on_soloist("flow-start");
         app.soloist_device_id = None;
@@ -497,6 +521,107 @@ fn draw_{field}(app: &mut App, ui: &mut egui::Ui, source: &Loadable<Vec<crate::a
 s=replace(s,'    tracks: Loadable<Vec<crate::api::models::Track>>,','    tracks: &Loadable<Vec<crate::api::models::Track>>,')
 p.write_text(s)
 
+def edit(file,*changes):
+    file=P(file)
+    s=file.read_text()
+    for old,new in changes:
+        s=replace(s,old,new)
+    file.write_text(s)
+stamp='std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()'
+def mark(label):
+    return 'if std::env::var_os("SPOTIFLOW_TIMING").is_some() { eprintln!("Spotiflow {} ms: '+label+'", '+stamp+'); }\n'
+edit("src/app.rs",('    fn set_play_pending(&mut self, keys: Vec<String>) {','''    pub(crate) fn flow_show_wait(&self, ctx: &egui::Context) -> bool {
+        if let Some(at) = self.pending_play_at
+            && let Some(left) = std::time::Duration::from_millis(800).checked_sub(at.elapsed())
+        {
+            ctx.request_repaint_after(left);
+            return false;
+        }
+        true
+    }
+
+    fn set_play_pending(&mut self, keys: Vec<String>) {'''),
+('self.set_play_pending(keys);',mark("selected")+'        self.set_play_pending(keys);'))
+edit("src/ui/widgets.rs",('''    RowLook {
+        unavailable: !app.row_playable(row.item),
+        is_current,
+        pending: played_copy && app.play_pending(row.item.uri()),
+        playing: is_current && app.believed_playing(),''','''    let requested = played_copy && !matches!(row.context, RowContext::Queue)
+        && app.play_pending(row.item.uri());
+    let starting = requested && !app.play_held();
+    RowLook {
+        unavailable: !app.row_playable(row.item),
+        is_current: is_current || starting,
+        pending: requested && app.flow_show_wait(ui.ctx()),
+        playing: starting || (is_current && app.believed_playing()),'''))
+edit("src/ui/collection.rs",('let now_playing_here = context_here && app.believed_playing();','let now_playing_here = (context_here && app.believed_playing()) || (app.play_pending(uri) && !app.play_held());'),('if app.play_pending(uri) {','if app.play_pending(uri) && app.flow_show_wait(ui.ctx()) {'))
+p=P("src/ui/player_bar.rs")
+s=p.read_text()
+i=s.index('if transport_shows_spinner(app, now) {')
+j=s.rindex('let playing = now.is_some_and(|now| now.playing);',0,i)
+s=s[:j]+replace(s[j:i],'let playing = now.is_some_and(|now| now.playing);','''let playing = if app.any_play_pending() && !app.play_held() {
+        app.believed_playing()
+    } else { now.is_some_and(|now| now.playing) };''')+s[i:]
+p.write_text(replace(s,'if transport_shows_spinner(app, now) {','if transport_shows_spinner(app, now) && app.flow_show_wait(ui.ctx()) {'))
+edit('src/soloist/protocol.rs',
+('Some(config),\n        false,','Some(config),\n        true,'),
+('    serial: Arc<tokio::sync::Mutex<()>>,','''    serial: Arc<tokio::sync::Mutex<()>>,
+    reads: Arc<tokio::sync::Mutex<()>>,'''),
+('let _guard = self.serial.lock().await;\n        self.rpc_unlocked(port, body','let _guard = self.reads.lock().await;\n        self.rpc_unlocked(port, body'),
+('RemoteAction::Play => return None, // Preserve context, ordering and selected occurrence.', '''RemoteAction::Play => {
+            let p = play.as_ref()?;
+            let uri = p.context_uri.as_deref()?;
+            let id = uri.strip_prefix("spotify:album:").or_else(||uri.strip_prefix("spotify:playlist:"))?;
+            if id.is_empty() || !id.bytes().all(|b|b.is_ascii_alphanumeric())
+                || !p.uris.is_empty() || p.position_ms != 0
+                || p.offset_position.is_some() || p.offset_uri.is_some() { return None; }
+            json!({"command":"play","uri":uri})
+        },'''),
+('crate::api::PlayRequest::context("spotify:album:album"),','crate::api::PlayRequest::context("spotify:album:album").starting_at_index(3),'),
+('    fn a_song_on_its_own_goes_through_soloist_play_so_autoplay_follows_it() {','''    fn zero_session_routes_local_context() {
+        for uri in ["spotify:album:abc", "spotify:playlist:def"] {
+            let p = crate::api::PlayRequest::context(uri);
+            assert_eq!(commands(&remote_play(p.clone()),true).unwrap(),vec![json!({"command":"play","uri":uri})]);
+            assert!(commands(&remote_play(p.starting_at_index(17)), true).is_none());
+        }
+    }
+
+    #[test]
+    fn a_song_on_its_own_goes_through_soloist_play_so_autoplay_follows_it() {'''),
+('let commands = commands(request, self.autoplay())?;', 'let commands = commands(request, self.autoplay())?;\n                '+mark('local control')))
+edit('src/soloist/mod.rs',('if changed.elapsed() >= Duration::from_millis(400) {','if kind == "track_changed" || changed.elapsed() >= Duration::from_millis(400) {'),
+('if message["status"] == "playing" && !played {','if message["status"] == "playing" { '+mark('Soloist playing')+' } else if message["status"] == "buffering" { '+mark('Soloist buffering')+' }\n                            if message["status"] == "playing" && !played {'))
+edit(d/'player.rs',('''  let cluster = observer.cluster();
+  let to = target(&cluster, query)?;
+  let explicit_device = query_value(query, "device_id").is_some();
+  let soloist = is_soloist_device(&cluster, &to);''','''  let (to, soloist, playing) = {
+    let cluster = observer.cluster.lock().unwrap_or_else(|e| e.into_inner());
+    let to = target(&cluster, query)?;
+    let soloist = is_soloist_device(&cluster, &to);
+    let playing = is_playing_on(&cluster, &to);
+    (to, soloist, playing)
+  };
+  let explicit_device = query_value(query, "device_id").is_some();'''),
+('if is_playing_on(&cluster, &to) {','if playing {'))
+edit(d/'router.rs',('''let profile = session
+    .session()
+    .spclient()
+    .get_user_profile(&username, Some(0), Some(0))
+    .await
+    .ok()''','''let profile = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+    session.session().spclient().get_user_profile(&username, Some(0), Some(0)).await
+  }).await.ok().and_then(|r| r.ok())'''))
+edit('src/backend.rs',('self.on_web_signed_in(source, *token);','self.on_web_signed_in(source, *token, false);'),('self.on_web_signed_in(source, token);','self.on_web_signed_in(source, token, true);'),
+('fn on_web_signed_in(&mut self, source: ApiSource, token: crate::auth::StoredToken)', 'fn on_web_signed_in(&mut self, source: ApiSource, token: crate::auth::StoredToken, restored: bool)'),
+('self.web_tokens[web_slot(source).index()] = Some(tokens.clone());','tokens.restored.store(restored, std::sync::atomic::Ordering::Relaxed);\n        self.web_tokens[web_slot(source).index()] = Some(tokens.clone());'))
+edit('src/api/client.rs',('    remember: std::sync::atomic::AtomicBool,','    pub(crate) restored: std::sync::atomic::AtomicBool,\n    remember: std::sync::atomic::AtomicBool,'),
+('remember: std::sync::atomic::AtomicBool::new(false),','restored: std::sync::atomic::AtomicBool::new(false),\n            remember: std::sync::atomic::AtomicBool::new(false),'),
+('let pending = self\n            .lease\n            .save(crate::credentials::Grant::Web(token.clone()));','''if self.restored.swap(false, std::sync::atomic::Ordering::Relaxed) { return Ok(()); }
+        let pending = self
+            .lease
+            .save(crate::credentials::Grant::Web(token.clone()));'''),
+('*guard = updated;','self.restored.store(false, std::sync::atomic::Ordering::Relaxed);\n                        *guard = updated;'))
+
 p=P("src/updates.rs")
 s=p.read_text()
 i=s.index("pub fn install_kept(")
@@ -539,6 +664,13 @@ identity=-
 if security find-identity -v -p codesigning | grep -F '"Spotifast Local Signing"' >/dev/null; then
   identity="Spotifast Local Signing"
 fi
+if [[ -d "$dest" ]]; then
+  prev=$(codesign -d -r- "$dest" 2>&1 | sed -n 's/^designated => //p')
+  if [[ "$prev" == *"certificate leaf"* && "$identity" == "-" ]]; then
+    echo "Your previous signing identity is unavailable. Keeping your signed app."
+    exit 1
+  fi
+fi
 cp "$helper" "$app/Contents/MacOS/session-helper"
 codesign --force --sign "$identity" "$app/Contents/MacOS/session-helper"
 resources="$app/Contents/Resources"
@@ -549,6 +681,9 @@ for key in CFBundleName CFBundleDisplayName; do
 done
 codesign --force --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
+if [[ "${prev:-}" == *"certificate leaf"* ]]; then
+  codesign --verify -R="$prev" "$app" || { echo "Signing certificate or identifier changed. Keeping your current app."; exit 1; }
+fi
 if [[ -e "$dest" ]]; then
   test -f "$dest/Contents/Resources/flow-version"
   echo "$app" > "$state/next-backup"
