@@ -1,0 +1,351 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+mode=${1:-install}
+case "$mode" in install|auto|manual|check|rollback) ;; *) exit 2;; esac
+self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+state="$HOME/Developer/Spotiflow"
+logs="$HOME/Library/Logs/Spotiflow"
+dest="$HOME/Applications/Spotiflow.app"
+mkdir -p "$state" "$logs" "$HOME/Applications"
+if ! mkdir "$state/lock" 2>/dev/null; then echo "Another build or stale lock at $state/lock"; exit 1; fi
+log="$logs/$(date +%Y%m%d-%H%M%S).log"
+notify(){ echo "$1"; /usr/bin/osascript -e "display notification \"$1\" with title \"Spotiflow\"" || true; }
+finish(){
+  rc=$?
+  rmdir "$state/lock" || true
+  if [[ $rc != 0 ]]; then
+    notify "Update failed. Check Library/Logs/Spotiflow."
+    open -R "$log" || true
+  fi
+}
+trap finish EXIT
+if [[ "$mode" == install || "$mode" == rollback ]]; then exec > >(tee "$log") 2>&1; else exec >>"$log" 2>&1; fi
+echo "Spotiflow $mode $(date)"
+swap(){
+python3 - "$1" "$2" <<'PY'
+import ctypes,os,sys
+fn=ctypes.CDLL(None,use_errno=True).renamex_np
+if fn(os.fsencode(sys.argv[1]),os.fsencode(sys.argv[2]),2):
+    raise OSError(ctypes.get_errno(),"macOS bundle exchange failed")
+PY
+}
+if [[ "$mode" == rollback ]]; then
+  last=$(cat "$state/previous")
+  codesign --verify --deep --strict "$last"
+  swap "$last" "$dest"
+  echo "Rolled back. Relaunch Spotiflow."
+  exit 0
+fi
+unset CODESIGN_IDENTITY LOCAL_CODESIGN_IDENTITY GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+version=0.19.0
+if [[ "$mode" == install && -e "$dest" ]]; then
+  echo "Spotiflow is already installed. Use manual to check for updates."
+  exit 0
+fi
+if [[ "$mode" != install ]]; then
+  current=$(cat "$dest/Contents/Resources/flow-version")
+  version=$(curl --max-time 25 -fsSL https://api.github.com/repos/crmne/spotifast/releases/latest | python3 -c 'import json,sys,re
+r=json.load(sys.stdin)
+tag=r["tag_name"]
+assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",tag) and not r["prerelease"] and not r["draft"]
+print(tag[1:])')
+  echo "Installed $current, upstream $version"
+  if python3 -c 'import sys;sys.exit(tuple(map(int,sys.argv[1].split(".")))>tuple(map(int,sys.argv[2].split("."))))' "$version" "$current"; then
+    if [[ "$mode" == manual ]]; then notify "Already up to date."; fi
+    exit 0
+  fi
+  if [[ "$mode" == check ]]; then notify "Release available. Choose Check for updates to build."; exit 0; fi
+  if [[ "$mode" == auto && -f "$state/failed-$version" ]]; then exit 0; fi
+  touch "$state/failed-$version"
+fi
+work=$(mktemp -d "$state/build.XXXXXXXX")
+cp "$self" "$work/Spotiflow.sh"
+if [[ ! -d "$state/baseline" ]]; then
+  src="$HOME/spotifast"
+  git clone --no-local --quiet "$src" "$work/baseline"
+  grep -qx 'version = "0.19.0"' "$work/baseline/Cargo.toml"
+  git -C "$src" diff --binary HEAD -- src packaging/macos > "$work/local.patch"
+  if [[ -s "$work/local.patch" ]]; then git -C "$work/baseline" apply "$work/local.patch"; fi
+  if [[ -f "$src/src/api/catalog_cache.rs" ]]; then cp "$src/src/api/catalog_cache.rs" "$work/baseline/src/api/"; fi
+  git -C "$work/baseline" add -f src packaging/macos
+  git -C "$work/baseline" diff --cached --binary HEAD > "$work/baseline/local.patch"
+  mv "$work/baseline" "$state/baseline"
+fi
+git clone -q --local "$state/baseline" "$work/source"
+cd "$work/source"
+if [[ "$version" != 0.19.0 ]]; then
+  git fetch --no-tags https://github.com/crmne/spotifast.git "refs/tags/v$version"
+  base_commit=$(git rev-parse HEAD)
+  git checkout --detach FETCH_HEAD
+  if git diff --unified=0 "$base_commit" HEAD -- src | grep '^+[^+]' | grep -i 'api[.]spotify[.]com' > "$work/new-api-lines"; then
+    echo "New Web API references require review."
+    exit 1
+  fi
+fi
+grep -Fxq "version = \"$version\"" Cargo.toml
+if [[ -s "$state/baseline/local.patch" ]]; then git apply --3way "$state/baseline/local.patch"; fi
+sat="$work/spotatui"
+git clone --depth 1 --branch v0.50.0 https://github.com/LargeModGames/spotatui.git "$sat"
+[[ "$(git -C "$sat" rev-parse HEAD)" == bad01e74b2de8d425ec821d1b84c05b12a3afa34 ]]
+cat > "$work/transport.rs" <<'END_FILE'
+
+mod zero_transport {
+    use super::{ApiError,Value,Result};
+    use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};
+    use tokio::process::{Child,ChildStdin,ChildStdout,Command};
+    use std::process::Stdio;
+    struct Pipe {
+        _process: Child,
+        input: ChildStdin,
+        output: BufReader<ChildStdout>,
+    }
+    static PIPE: tokio::sync::Mutex<Option<Pipe>> = tokio::sync::Mutex::const_new(None);
+    fn failed(_: impl std::fmt::Display) -> ApiError {
+        ApiError::Network("Local Spotatui helper failed. No Web API fallback.".into())
+    }
+    fn start() -> Result<Pipe> {
+        let path = std::env::current_exe().map_err(failed)?.with_file_name("session-helper");
+        #[cfg(test)]
+        let path = std::env::var_os("ZERO_TEST_HELPER").map(std::path::PathBuf::from).unwrap_or(path);
+        let mut child = Command::new(path).stdin(Stdio::piped()).stdout(Stdio::piped())
+            .kill_on_drop(true).spawn().map_err(failed)?;
+        Ok(Pipe {
+            input: child.stdin.take().ok_or_else(||failed("stdin"))?,
+            output: BufReader::new(child.stdout.take().ok_or_else(||failed("stdout"))?),
+            _process: child,
+        })
+    }
+    fn validate(path:&str) -> Result<()> {
+        if !path.starts_with('/') || path.starts_with("//") || path.contains("..") ||
+            path.contains(':') || path.contains('?') || path.contains('#') {
+            return Err(ApiError::Status{status:400,message:"Expected a local session route.".into()});
+        }
+        Ok(())
+    }
+    pub(super) async fn call(verb:&str,path:&str,query:&[(&str,String)],body:Option<&Value>) -> Result<String> {
+        validate(path)?;
+        let mut line = serde_json::to_vec(&(verb,path,query,body)).map_err(failed)?;
+        line.push(b'\n');
+        let mut slot = PIPE.lock().await;
+        // Own the child until the reply is complete. Cancellation discards the
+        // pipe, so a delayed response cannot satisfy a later request.
+        let mut pipe = match slot.take() {Some(p)=>p,None=>start()?};
+        let mut reply = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(50),async {
+            pipe.input.write_all(&line).await?;
+            pipe.input.flush().await?;
+            pipe.output.read_line(&mut reply).await
+        }).await.map_err(failed)?.map_err(failed)?;
+        let result:Value = serde_json::from_str(&reply).map_err(failed)?;
+        *slot=Some(pipe);
+        if let Some(data)=result.get("data") {return Ok(data.to_string())}
+        Err(ApiError::Status {
+            status:result["code"].as_u64().unwrap_or(502) as u16,
+            message:result["error"].as_str().unwrap_or("Unsupported session request").to_string()
+        })
+    }
+    #[test]
+    fn zero_session_routes() {
+        assert!(validate("/artists/abc/albums").is_ok());
+        for path in ["https://api.spotify.com/v1/me", "//example.com", "/../me"] {
+            assert!(validate(path).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_session_routes_typed() {
+        if std::env::var_os("ZERO_TEST_HELPER").is_none() {return}
+        let me = call("GET","/me",&[],None).await.unwrap();
+        let user:super::User = serde_json::from_str(&me).expect("profile schema");
+        assert!(!user.id.is_empty());
+        let q=[("limit","2".to_owned()),("include_groups","album".to_owned())];
+        let page=call("GET","/artists/3fMbdgg4jU18AjLCKBhRSm/albums",&q,None).await.unwrap();
+        let parsed:super::Page<super::Album>=serde_json::from_str(&page).expect("album schema");
+        assert!(!parsed.items.is_empty() && parsed.items.iter().all(|a| !a.id.is_empty() && a.album_group.as_deref()==Some("album")));
+        let err=call("GET","/unsupported-test",&[],None).await.unwrap_err();
+        assert_eq!(err.status(),Some(501));
+        drop(PIPE.lock().await.take());
+    }
+}
+
+END_FILE
+cat > "$work/helper.rs" <<'END_FILE'
+
+// A private stdin/stdout protocol. No network listener or developer token.
+pub async fn zero_serve() -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut output = tokio::io::stdout();
+    while let Some(line) = input.next_line().await? {
+        type Request = (String, String, Vec<(String,String)>, Option<Value>);
+        let (verb, path, pairs, body): Request = serde_json::from_str(&line)?;
+        let method = Method::from_bytes(verb.as_bytes())?;
+        let query = pairs.iter().map(|(k,v)| (k.as_str(),v.clone())).collect::<Vec<_>>();
+        let answer = async {
+            let Some(route) = Route::parse(&method, &path) else {
+                return json!({"error":"Spotatui does not support this operation.","code":501});
+            };
+            let live = match session::current().await {
+                Ok(s) => s,
+                Err(e) => return json!({"error":e.message(),"code":409}),
+            };
+            if live.username() != include_str!("zero-account.txt").trim() {
+                return json!({"error":"Spotatui and the selected Spotifast account differ.","code":409});
+            }
+            match Box::pin(run(&live, route, &query, body.as_ref())).await {
+                Ok(data) => json!({"data":data}),
+                Err(e) => {
+                    let code = e.downcast_ref::<SpotifyApiError>().map(|x|x.status.as_u16()).unwrap_or(502);
+                    json!({"error":"Spotatui session request failed.","code":code})
+                }
+            }
+        };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(45),answer)
+            .await.unwrap_or_else(|_| json!({"error":"Spotify session timed out.","code":504}));
+        let mut bytes = serde_json::to_vec(&response)?;
+        bytes.push(b'\n');
+        output.write_all(&bytes).await?;
+        output.flush().await?;
+    }
+    Ok(())
+}
+
+END_FILE
+cat > "$work/change.py" <<'END_FILE'
+from pathlib import Path as P
+import sys,re
+sat,work=map(P,sys.argv[1:])
+def replace(s,old,new):
+    if s.count(old)!=1: raise SystemExit("Unexpected source version at "+old[:55])
+    return s.replace(old,new)
+p=P("src/api/client.rs")
+s=p.read_text()
+start=s.index("    async fn send_body(")
+a=s.index(" {\n",s.index(") -> Result<",start))+3
+b=s.index("\n    }\n",a)
+assert 'let url = if path.starts_with("http")' in s[a:b] and '.request(method.clone(), &url)' in s[a:b]
+cached="Result<(String, u64)>" in s[start:a]
+assert cached or "Result<String>" in s[start:a]
+branch='''
+        self.provider()?;
+        if jpeg.is_some() {
+            return Err(ApiError::Status{status:501,message:"Cover upload unavailable in session mode.".into()});
+        }
+        let _activity = ActivityGuard::begin(&self.activity);
+        let text = zero_transport::call(method.as_str(),path,query,body).await?;
+        Ok(RETURN_VALUE)
+'''.replace("RETURN_VALUE","(text, 0)" if cached else "text")
+# Original test-only HTTP transport remains available to the mock-server tests.
+s=s[:start]+"    #[cfg(not(test))]\n"+s[start:a]+branch+"    }\n\n    #[cfg(test)]\n"+s[start:]
+s+="\n"+(work/"transport.rs").read_text()
+p.write_text(s)
+d=sat/"src/infra/spotify"
+p=d/"session.rs"
+s=replace(p.read_text(),'drop_refused_login(install(&mut slot, connect(None).await))','install(&mut slot, connect(None).await)')
+p.write_text(replace(s,'session.connect(credentials, true)','session.connect(credentials, false)'))
+p=d/"catalog.rs"
+s=replace(p.read_text(),'pub async fn artist_albums(','''pub async fn artist_albums(
+  wanted: Option<&str>,''')
+idx=s.index('pub async fn artist_albums(')
+s=s[:idx]+replace(s[idx:],'.flat_map(|(group, albums)| {','''.filter(|(group,_)| wanted.is_none_or(|v| v.is_empty() || v.split(',').any(|g| g == *group)))
+    .flat_map(|(group, albums)| {''')
+p.write_text(s)
+p=d/"router.rs"
+s=replace(p.read_text(),'catalog::artist_albums(session, &id, paging(20))','catalog::artist_albums(value("include_groups"), session, &id, paging(20))')
+p.write_text(s+'\n'+(work/"helper.rs").read_text())
+with (d/'mod.rs').open('a') as f: f.write('\npub use router::zero_serve;\n')
+with (sat/'src/lib.rs').open('a') as f: f.write('\npub use infra::spotify::zero_serve;\n')
+with (sat/'Cargo.toml').open('a') as f: f.write('\n[[bin]]\nname = "session-helper"\npath = "src/zero_main.rs"\n')
+(sat/'src/zero_main.rs').write_text('''#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    spotatui::zero_serve().await
+}
+''')
+
+p=P('src/app.rs')
+s=p.read_text()
+start=s.index('    fn check_for_updates(&mut self, manual: bool) {')
+end=s.index('\n    }',start)
+assert 'Command::CheckForUpdates' in s[start:end]
+s=s[:start]+'''    fn check_for_updates(&mut self, manual: bool) {
+        self.last_update_check = Some(Instant::now());
+        let mode = if manual { "manual" } else if self.settings.update_automatically { "auto" } else { "check" };
+        let result = std::env::current_exe().and_then(|exe| {
+            let script = exe.with_file_name("../Resources/Spotiflow.sh");
+            std::process::Command::new("/bin/bash").arg(script).arg(mode)
+                .stdin(std::process::Stdio::null()).spawn()
+        });
+        match result {
+            Ok(mut child) => {
+                std::thread::spawn(move || { let _ = child.wait(); });
+                if manual { self.toast("Checking Spotiflow updates. See ~/Library/Logs/Spotiflow".to_string()); }
+            }
+            Err(_) => self.toast("Could not launch Spotiflow updater".to_string()),
+        }'''+s[end:]
+p.write_text(s)
+p=P("src/updates.rs")
+s=p.read_text()
+i=s.index("pub fn install_kept(")
+j=s.index("\n}",i)
+s=s[:s.index("{",i)]+"{\n    let _ = (automatic, newest_run, arguments);\n    false"+s[j:]
+p.write_text(s.replace("crmne/spotifast","tlt1111/Spotiflow"))
+p=P("src/ui/settings.rs")
+s=p.read_text().replace("Downloads new releases in the background and installs them the next time Spotifast starts.","Builds stable releases locally. Restart after a successful update. Logs in ~/Library/Logs/Spotiflow.")
+p.write_text(s)
+
+END_FILE
+python3 "$work/change.py" "$sat" "$work"
+python3 - "$sat" <<'PY'
+import os,sys,re
+from pathlib import Path
+root=Path.home()/'Library/Caches/me.paolino.spotifast/playlists'
+ids=[p.name for p in root.glob('*') if p.is_dir() and re.fullmatch(r'[a-zA-Z0-9_.-]+',p.name) and not p.name.startswith('.')]
+expected=os.environ.get('SPOTIFAST_ACCOUNT') or (ids[0] if len(ids)==1 else '')
+if not expected or expected not in ids:
+    sys.exit("Need one recognized Spotifast account. Set SPOTIFAST_ACCOUNT to your Spotify username from the playlists cache.")
+(Path(sys.argv[1])/'src/infra/spotify/zero-account.txt').write_text(expected)
+PY
+echo "Replaced Spotifast's production send_body. Account check enabled."
+
+[[ "$(uname -s)" == Darwin ]] || { echo "Run on your Mac."; exit 1; }
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+
+export CARGO_TARGET_DIR="$HOME/Library/Caches/spotifast-zero-helper"
+(
+  cd "$sat"
+  cargo build --locked --release --no-default-features --features streaming --bin session-helper
+)
+helper="$CARGO_TARGET_DIR/release/session-helper"
+export CARGO_TARGET_DIR="$HOME/Library/Caches/spotifast-zero-client"
+ZERO_TEST_HELPER="$helper" cargo test --release --locked --lib zero_session_routes
+cargo build --release --locked --bin spotifast
+app="$work/Spotiflow.app"
+bash packaging/macos/bundle.sh "$CARGO_TARGET_DIR/release/spotifast" "$app" "$version"
+identity=-
+if security find-identity -v -p codesigning | grep -F '"Spotifast Local Signing"' >/dev/null; then
+  identity="Spotifast Local Signing"
+fi
+cp "$helper" "$app/Contents/MacOS/session-helper"
+codesign --force --sign "$identity" "$app/Contents/MacOS/session-helper"
+resources="$app/Contents/Resources"
+cp "$work/Spotiflow.sh" "$resources/"
+echo "$version" > "$resources/flow-version"
+for key in CFBundleName CFBundleDisplayName; do
+  /usr/libexec/PlistBuddy -c "Set :$key Spotiflow" "$app/Contents/Info.plist" || /usr/libexec/PlistBuddy -c "Add :$key string Spotiflow" "$app/Contents/Info.plist"
+done
+codesign --force --sign "$identity" "$app"
+codesign --verify --deep --strict "$app"
+if [[ -e "$dest" ]]; then
+  test -f "$dest/Contents/Resources/flow-version"
+  echo "$app" > "$state/next-backup"
+  swap "$app" "$dest"
+  mv "$state/next-backup" "$state/previous"
+else
+  mv "$app" "$dest"
+fi
+rm -f "$state/failed-$version"
+notify "Spotiflow $version ready. Quit and reopen to use it."
+if [[ "$mode" == install ]]; then open -R "$dest"; fi
