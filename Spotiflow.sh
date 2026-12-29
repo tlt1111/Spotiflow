@@ -622,6 +622,207 @@ edit('src/api/client.rs',('    remember: std::sync::atomic::AtomicBool,','    pu
             .save(crate::credentials::Grant::Web(token.clone()));'''),
 ('*guard = updated;','self.restored.store(false, std::sync::atomic::Ordering::Relaxed);\n                        *guard = updated;'))
 
+# Treat a selected row as one transition, even when the old track reports
+# playing, then paused, before the new track arrives.
+p=P('src/app.rs')
+s=p.read_text()
+s=replace(s,'    played_row: Option<PlayedRow>,','    flow_row_at: Option<Instant>,\n    played_row: Option<PlayedRow>,')
+s=replace(s,'            played_row: None,','            flow_row_at: None,\n            played_row: None,')
+s=replace(s,'    fn reset_data(&mut self) {','    fn reset_data(&mut self) {\n        self.flow_row_at = None;')
+s=replace(s,'    fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {','''    fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {
+        self.flow_row_at = None;''')
+s=replace(s,'        self.set_play_pending(keys);','''        self.set_play_pending(keys);
+        if request.offset_uri.is_some() || request.offset_position.is_some() {
+            self.flow_row_at = Some(Instant::now());
+        }''')
+s=replace(s,'    fn remote_failed(&mut self, action: RemoteAction, error: &crate::api::ApiError) {','''    fn remote_failed(&mut self, action: RemoteAction, error: &crate::api::ApiError) {
+        if matches!(action, RemoteAction::Play) { self.flow_row_at = None; }''')
+s=replace(s,'    fn cancel_queued_play(&mut self) {','    fn cancel_queued_play(&mut self) {\n        self.flow_row_at = None;')
+s=replace(s,'    fn toggle_play(&mut self) {','''    fn toggle_play(&mut self) {
+        let switching = self.flow_row_starting();
+        self.flow_row_at = None;''')
+i=s.index('    fn toggle_play(&mut self) {')
+j=s.index('    fn tick_sleep_timer',i)
+s=s[:i]+replace(s[i:j],'let playing = self.now_playing().map(|now| now.playing);','let playing = if switching { Some(true) } else { self.now_playing().map(|now| now.playing) };')+s[j:]
+s=replace(s,'    pub(crate) fn flow_show_wait(','''    fn flow_row_starting(&self) -> bool {
+        self.flow_row_at.is_some_and(|at| at.elapsed() < Duration::from_millis(1800))
+            && self.played_row.is_some() && !self.play_held()
+            && self.assumed_context.is_some()
+    }
+
+    pub(crate) fn flow_starting_here(&self, uri: &str) -> bool {
+        self.flow_row_starting() && self.played_row.as_ref().is_some_and(|row| row.context == uri)
+    }
+
+    pub(crate) fn flow_current(&self, uri: &str) -> bool {
+        if let Some(intent) = &self.intent_track && self.intent_held(intent) {
+            return intent.uri == uri;
+        }
+        if let Some(now) = &self.frame_now { return now.uri == uri; }
+        self.now_playing().is_some_and(|now| now.uri == uri)
+    }
+
+    pub(crate) fn flow_show_wait(''')
+s=replace(s,'        self.now_playing().is_some_and(|now| now.playing)\n    }\n\n    pub fn playing_context_shuffle','''        if let Some(now) = &self.frame_now { return now.playing; }
+        self.now_playing().is_some_and(|now| now.playing)
+    }
+
+    pub fn playing_context_shuffle''')
+s=replace(s,'                        if let Some((wanted, _)) = self.optimistic_playing\n                            && self','''                        // A still-playing previous track cannot confirm the new selection.
+                        let confirmed_row = self.remote.as_ref().is_some_and(|remote|
+                            remote.state.is_playing && remote.state.item.as_ref().is_some_and(|item|
+                                self.played_row.as_ref().is_some_and(|row| row.uri == item.uri())));
+                        if confirmed_row { self.flow_row_at = None; }
+                        if let Some((wanted, _)) = self.optimistic_playing
+                            && (!wanted || !self.flow_row_starting())
+                            && self''')
+s=replace(s,'let repeated = rows.iter().filter(|row| holds(row)).count() > 1;', 'let repeated = rows.iter().filter(|row| holds(row)).nth(1).is_some();')
+s=replace(s,'        self.apply_actions(ctx);\n        let autoscroll =','''        let interacted = !self.actions.is_empty();
+        self.apply_actions(ctx);
+        if interacted { ctx.request_repaint(); }
+        let autoscroll =''')
+s=replace(s,'        self.refresh_frame_now();\n        self.sync_media_controls(ctx);','''        // The first snapshot is still valid on a passive frame. Restore
+        // it after apply_actions drops it. Recompute after any interaction.
+        self.refresh_frame_now();
+        self.sync_media_controls(ctx);''')
+s=replace(s,'        self.apply_actions(ctx);\n        if interacted', '''        let snapshot = if !interacted { self.frame_now.take() } else { None };
+        self.apply_actions(ctx);
+        if interacted''')
+s=replace(s,'        self.refresh_frame_now();\n        self.sync_media_controls(ctx);','''        if interacted { self.refresh_frame_now(); } else { self.frame_now = snapshot; }
+        self.sync_media_controls(ctx);''')
+anchor='    fn zero_session_routes_feedback_delay() {'
+s=replace(s,anchor,'''    fn zero_session_routes_playlist_switch() {
+        let (_,mut app) = listening_on_soloist("flow-switch");
+        let uri = "spotify:playlist:p";
+        app.assumed_context = Some(AssumedContext { uri:uri.into(), shuffle:None, at:Instant::now() });
+        app.played_row = Some(PlayedRow { context:uri.into(), view:false, index:3, uri:"spotify:track:t".into() });
+        app.flow_row_at = Some(Instant::now());
+        app.clear_play_pending();
+        assert!(app.flow_starting_here(uri));
+        assert!(!app.flow_starting_here("spotify:playlist:q"));
+        app.flow_row_at = Some(Instant::now()-Duration::from_secs(2));
+        assert!(!app.flow_starting_here(uri));
+        app.flow_row_at = Some(Instant::now());
+        app.cancel_queued_play();
+        assert!(!app.flow_starting_here(uri));
+        app.backend.shutdown();
+    }
+
+    #[test]
+'''+anchor)
+p.write_text(s)
+p=P("src/ui/widgets.rs")
+s=p.read_text()
+i=s.index('    let played_copy = app.row_is_played_copy(')
+j=s.index('    let starting = requested',i)
+s=s[:i]+'''    // Resolve a playlist occurrence only for a candidate. Do not build an
+    // owned NowPlaying and canonical playlist URI for every visible row.
+    let uri = row.item.uri();
+    let current = app.flow_current(uri);
+    let pending = app.play_pending(uri);
+    let played_copy = (current || pending) && !matches!(row.context, RowContext::Queue)
+        && app.row_is_played_copy(row.context, row.index, uri);
+    let is_current = current && played_copy;
+    let requested = pending && played_copy;
+'''+s[j:]
+p.write_text(s)
+edit('src/ui/collection.rs',
+('let context_here = app.playing_context_uri().as_deref() == Some(uri.as_str());','''let switching = app.flow_starting_here(uri);
+            let context_here = switching || app.playing_context_uri().as_deref() == Some(uri.as_str());'''),
+('let now_playing_here = (context_here && app.believed_playing()) || (app.play_pending(uri) && !app.play_held());','let now_playing_here = switching || (context_here && app.believed_playing()) || (app.play_pending(uri) && !app.play_held());'),
+('if app.play_pending(uri) && app.flow_show_wait(ui.ctx()) {','if !switching && app.play_pending(uri) && app.flow_show_wait(ui.ctx()) {'))
+# Explicit picks carry the start position. Preserve shuffle, but put the
+# selected song on the wire first just as the URI-list path does.
+edit('src/api/client.rs',('if request.starts_with_uris() {','''if request.starts_with_uris()
+            || (request.context_uri.as_deref().is_some_and(|uri|
+                uri.starts_with("spotify:playlist:") || uri.starts_with("spotify:album:"))
+                && (request.offset_uri.is_some() || request.offset_position.is_some())) {'''))
+# Cache just the currently playing item's static metadata in this observer.
+# Progress, active device, volume and playback state always come from the cluster.
+p=d/'player.rs'
+s=replace(p.read_text(),'pub struct Observer {','''pub struct Observer {
+  flow_item: Mutex<Option<(String, std::time::Instant, Value)>>,''')
+for anchor in ('cluster: Mutex::new(register(session).await?),','cluster: Mutex::new(Cluster::new()),'):
+    s=replace(s,anchor,'flow_item: Mutex::new(None),\n      '+anchor)
+i=s.index('  let cluster = observer(session).await?.cluster();',s.index('pub async fn playback_state('))
+j=s.index('\n}',i)
+s=s[:i]+'''  let observer = observer(session).await?;
+  let (uri, mut out) = {
+    let cluster = observer.cluster.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = cluster.device.get(&cluster.active_device_id) else {
+      return Ok(Value::Null);
+    };
+    let state = &cluster.player_state;
+    let uri = state.track.uri.to_string();
+    let kind = if uri.starts_with("spotify:episode:") { "episode" } else { "track" };
+    let out = json!({
+      "device": device_json(&cluster.active_device_id, device, true),
+      "repeat_state": repeat_state(&cluster),
+      "shuffle_state": state.options.shuffling_context,
+      "context": context_json(&cluster),
+      "timestamp": state.timestamp,
+      "progress_ms": progress_ms(&cluster, chrono::Utc::now().timestamp_millis()),
+      "is_playing": state.is_playing && !state.is_paused,
+      "currently_playing_type": kind,
+      "actions": { "disallows": {} },
+    });
+    (uri,out)
+  };
+  let cached = observer.flow_item.lock().unwrap_or_else(|e|e.into_inner())
+    .as_ref().filter(|(key,at,_)| key == &uri && at.elapsed() < Duration::from_secs(60))
+    .map(|(_,_,item)|item.clone());
+  out["item"] = if let Some(item) = cached { item }
+    else if let Some(item) = playable(session,&uri).await? {
+      *observer.flow_item.lock().unwrap_or_else(|e|e.into_inner()) =
+        Some((uri,std::time::Instant::now(),item.clone()));
+      item
+    } else { Value::Null };
+  Ok(out)'''+s[j:]
+s=replace(s,'let to = target(&observer.cluster(), query)?;', '''let to = {
+    let cluster = observer.cluster.lock().unwrap_or_else(|e| e.into_inner());
+    target(&cluster, query)?
+  };''')
+p.write_text(s)
+# Avoid re-canonicalizing the same context for each card of a shelf.
+p=P('src/ui/home.rs')
+s=p.read_text()
+for loop,entity in [('    for playlist in playlists {','playlist'),('            for artist in artists {','artist'),('    for row in 0..rows {','')]:
+    pad=loop[:len(loop)-len(loop.lstrip())]
+    s=replace(s,loop,pad+'let flow_context = app.playing_context_uri();\n'+loop)
+    key=(entity+'.' if entity else '')+'uri.as_str()'
+    s=replace(s,'app.playing_context_uri().as_deref() == Some('+key+')','flow_context.as_deref() == Some('+key+')')
+p.write_text(s)
+p=P("src/app.rs")
+s=replace(p.read_text(),'.is_some_and(|played| self.current_track_uri().as_ref() != Some(&played.uri))','.is_some_and(|played| !self.flow_row_starting() && !self.flow_current(&played.uri))')
+s=replace(s,'if confirmed_row { self.flow_row_at = None; }','''if confirmed_row && let Some(at) = self.flow_row_at.take()
+                            && std::env::var_os("SPOTIFLOW_TIMING").is_some()
+                        {
+                            eprintln!("Spotiflow selection to matching playing state: {} ms",at.elapsed().as_millis());
+                        }''')
+s=replace(s,'        self.recent_contexts.retain(|held| held != uri);','''        if self.recent_contexts.first().is_some_and(|held| held == uri) { return; }
+        self.recent_contexts.retain(|held| held != uri);''')
+s=replace(s,'        if interacted { ctx.request_repaint(); }','        if interacted && self.flow_row_at.is_some() { ctx.request_repaint(); }')
+s=replace(s,'            && self.played_row.is_some() && !self.play_held()\n            && self.assumed_context.is_some()', '''            && !self.play_held()
+            && self.played_row.as_ref().is_some_and(|row| self.assumed_context.as_ref()
+                .is_some_and(|context| context.uri == row.context))''')
+s=replace(s,'        if let Some(intent) = &self.intent_track && self.intent_held(intent) {','''        if self.flow_row_starting() {
+            return self.played_row.as_ref().is_some_and(|row| row.uri == uri);
+        }
+        if let Some(intent) = &self.intent_track && self.intent_held(intent) {''')
+s=replace(s,'    fn flow_row_starting(&self) -> bool {','    pub(crate) fn flow_row_starting(&self) -> bool {')
+p.write_text(s)
+edit('src/ui/widgets.rs', ('playing: starting || (is_current && app.believed_playing()),','playing: starting || (is_current && (app.flow_row_starting() || app.believed_playing())),'))
+edit('src/ui/player_bar.rs',('let playing = if app.any_play_pending() && !app.play_held() {','let playing = if app.flow_row_starting() { true } else if app.any_play_pending() && !app.play_held() {'))
+edit('src/app.rs',
+('    pub(crate) fn apply(&mut self, action: Action, ctx: &egui::Context) {','''    pub(crate) fn apply(&mut self, action: Action, ctx: &egui::Context) {
+        if matches!(&action, Action::Next | Action::Previous | Action::Transfer(_) | Action::SignOut) {
+            self.flow_row_at = None;
+        }'''),
+('if interacted && self.flow_row_at.is_some() { ctx.request_repaint(); }','''if interacted && self.flow_row_starting() {
+            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(1800));
+        }'''))
+
 p=P("src/updates.rs")
 s=p.read_text()
 i=s.index("pub fn install_kept(")
