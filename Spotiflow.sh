@@ -86,6 +86,42 @@ if [[ "$version" != 0.19.0 ]]; then
 fi
 grep -Fxq "version = \"$version\"" Cargo.toml
 if [[ -s "$state/baseline-v2/local.patch" ]]; then git apply --3way "$state/baseline-v2/local.patch"; fi
+echo "Spotiflow dependency check v3"
+if grep -q 'httpdate::' src/api/client.rs; then
+  if ! grep -Eq '^httpdate[[:space:]]*=' Cargo.toml; then
+    git apply - <<'FLOW_MANIFEST'
+diff --git a/Cargo.toml b/Cargo.toml
+index 693e523..90038f4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -192,6 +192,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
+ # HTTP proxy (environment, and the OS proxy on macOS and Windows).
+ hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+ http = "1"
++httpdate = "1"
+ # `fs` is used by the playlist cache in `backend.rs`. On Linux the MPRIS
+ # dependency happens to turn it on, which is why leaving it out built
+ # there and nowhere else. `net` is the local HTTP-proxy tests. `signal`
+FLOW_MANIFEST
+  fi
+  if ! python3 -c 'import sys; sys.exit(0 if "\n \"httpdate\"," in open("Cargo.lock").read().split("name = \"spotifast\"\n",1)[1].split("[[package]]",1)[0] else 1)'; then
+    git apply - <<'FLOW_LOCK'
+diff --git a/Cargo.lock b/Cargo.lock
+index 450ecda..e8a7278 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6408,6 +6408,7 @@ dependencies = [
+  "harfrust 0.12.0",
+  "hmac 0.12.1",
+  "http",
++ "httpdate",
+  "hyper-util",
+  "image",
+  "jiff 1.1.1",
+FLOW_LOCK
+  fi
+  echo "Verified httpdate in Spotifast dependency files"
+fi
 sat="$work/spotatui"
 git clone --depth 1 --branch v0.50.0 https://github.com/LargeModGames/spotatui.git "$sat"
 [[ "$(git -C "$sat" rev-parse HEAD)" == bad01e74b2de8d425ec821d1b84c05b12a3afa34 ]]
