@@ -143,6 +143,7 @@ mod zero_transport {
     use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard};
     struct Job {
         lane: usize,
+        cancelling: bool,
         line: Vec<u8>,
         answer: oneshot::Sender<String>,
         // Keep a cancelled request's slot until its response has drained.
@@ -150,7 +151,12 @@ mod zero_transport {
         deadline: tokio::time::Instant,
     }
     static PIPE: Mutex<Option<mpsc::Sender<Job>>> = Mutex::const_new(None);
-    static LANES: [Mutex<()>; 3] = [Mutex::const_new(()), Mutex::const_new(()), Mutex::const_new(())];
+    static LANES: [Mutex<()>; 6] = [const { Mutex::const_new(()) }; 6];
+    fn search_lane(query:&[(&str,String)]) -> usize {
+        match query.iter().find(|(k,_)| *k=="type").map(|(_,v)| v.as_str()) {
+            Some("artist") => 3, Some("track") => 4, _ => 5,
+        }
+    }
     fn route_lane(verb:&str, path: &str) -> usize {
         if verb=="GET" && matches!(path,"/me"|"/me/player"|"/me/player/devices"|"/me/player/queue") {return 2;}
         match path {
@@ -165,11 +171,29 @@ mod zero_transport {
     // One outstanding command per lane. No retries for uncertain writes.
     async fn serve(mut pipe: Pipe, mut rx: mpsc::Receiver<Job>) -> std::io::Result<()> {
         let mut replies = pipe.output.lines();
-        let mut pending: [Option<Job>;3] = [None,None,None];
+        let mut pending: [Option<Job>;6] = std::array::from_fn(|_|None);
         loop {
             let next = pending.iter().flatten().map(|j| j.deadline).min();
             tokio::select! {
                 _ = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => break,
+                lane = std::future::poll_fn(|cx| {
+                    for (index,slot) in pending.iter_mut().enumerate().skip(3) {
+                        if let Some(job) = slot && !job.cancelling && job.answer.poll_closed(cx).is_ready() {
+                            return std::task::Poll::Ready(index);
+                        }
+                    }
+                    std::task::Poll::Pending
+                }) => {
+                    // Do not reuse the slot until the original reply or a
+                    // cancellation acknowledgement has been read.
+                    if let Some(job) = &mut pending[lane] {
+                        job.cancelling = true;
+                        tokio::time::timeout_at(job.deadline, async {
+                            pipe.input.write_all(&[b'0'+lane as u8,b'\n']).await?;
+                            pipe.input.flush().await
+                        }).await.map_err(|_|std::io::ErrorKind::TimedOut)??;
+                    }
+                }
                 job = rx.recv() => {
                     let Some(job) = job else {break};
                     if job.answer.is_closed() {continue}
@@ -184,7 +208,7 @@ mod zero_transport {
                 reply = replies.next_line() => {
                     let Some(mut line) = reply? else {break};
                     let lane = match line.as_bytes().first() {
-                        Some(b'0') => 0, Some(b'1') => 1, Some(b'2') => 2, _ => break,
+                        Some(b'0') => 0, Some(b'1') => 1, Some(b'2') => 2, Some(b'3') => 3, Some(b'4') => 4, Some(b'5') => 5, _ => break,
                     };
                     let Some(job) = pending[lane].take() else {break};
                     line.remove(0);
@@ -218,7 +242,7 @@ mod zero_transport {
     }
     pub(super) async fn call(verb:&str,path:&str,query:&[(&str,String)],body:Option<&Value>) -> Result<String> {
         validate(path)?;
-        let lane = route_lane(verb,path);
+        let lane = if verb=="GET" && path=="/search" { search_lane(query) } else { route_lane(verb,path) };
         let began = std::time::Instant::now();
         let guard = LANES[lane].lock().await;
         let queued = began.elapsed();
@@ -231,14 +255,17 @@ mod zero_transport {
             let mut slot = PIPE.lock().await;
             if slot.as_ref().is_none_or(|tx|tx.is_closed()) {
                 let pipe = start()?;
-                let (tx,rx) = mpsc::channel(3);
+                let (tx,rx) = mpsc::channel(6);
                 tokio::spawn(async move {let _ = serve(pipe,rx).await;});
                 *slot=Some(tx);
             }
-            slot.as_ref().unwrap().try_send(Job{lane,line,answer,_guard:guard,deadline})
+            slot.as_ref().unwrap().try_send(Job{lane,cancelling:false,line,answer,_guard:guard,deadline})
                 .map_err(|_|failed("dispatch"))?;
         }
         let reply = tokio::time::timeout_at(deadline,response).await.map_err(failed)?.map_err(failed)?;
+        if lane>=3 && std::env::var_os("SPOTIFLOW_TIMING").is_some() {
+            eprintln!("Spotiflow search lane {} queued {} ms, response {} ms",lane,queued.as_millis(),began.elapsed().saturating_sub(queued).as_millis());
+        }
         if path=="/me/player/play" && std::env::var_os("SPOTIFLOW_TIMING").is_some() {
             eprintln!("Spotiflow play: queued {} ms, request {} ms",queued.as_millis(),began.elapsed().saturating_sub(queued).as_millis());
         }
@@ -255,11 +282,55 @@ mod zero_transport {
         })
     }
     #[test]
+    fn zero_session_routes_search_lanes() {
+        let a=search_lane(&[("type","artist".to_owned())]);
+        let b=search_lane(&[("type","track".to_owned())]);
+        let c=search_lane(&[("type","album".to_owned())]);
+        assert_eq!((a,b,c),(3,4,5));
+        assert!(route_lane("GET","/artists/id/albums")<3);
+    }
+    #[test]
     fn zero_session_routes() {
         assert!(validate("/artists/abc/albums").is_ok());
         for path in ["https://api.spotify.com/v1/me", "//example.com", "/../me"] {
             assert!(validate(path).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zero_session_routes_cancel_in_flight_search() {
+        // Exercise the real transport with a deterministic child. It will
+        // not release the first request until it gets the cancel frame.
+        static TEST:Mutex<()> = Mutex::const_new(());
+        tokio::time::timeout(std::time::Duration::from_secs(8),async {
+            let mut child=Command::new("/bin/sh").arg("-c").arg(r#"
+                read -r a && test "$a" = "3old" || exit 1
+                read -r b && test "$b" = "4song" || exit 2
+                echo 4ready
+                read -r cancel && test "$cancel" = 3 || exit 3
+                echo 3cancelled
+                read -r c && test "$c" = "3new" || exit 4
+                echo 3fresh
+            "#).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+            let pipe=Pipe { input:child.stdin.take().unwrap(), output:BufReader::new(child.stdout.take().unwrap()), _process:child };
+            let (tx,rx)=mpsc::channel(6);
+            let actor=tokio::spawn(serve(pipe,rx));
+            async fn send_test(tx:&mpsc::Sender<Job>,lane:usize,line:&str)->oneshot::Receiver<String>{
+                static ARTIST:Mutex<()> = Mutex::const_new(());
+                let (answer,rx)=oneshot::channel();
+                let guard=if lane==3 { ARTIST.lock().await } else { TEST.lock().await };
+                assert!(tx.send(Job{lane,cancelling:false,line:format!("{line}\n").into_bytes(),answer,
+                    _guard:guard,deadline:tokio::time::Instant::now()+std::time::Duration::from_secs(6)}).await.is_ok());
+                rx
+            }
+            let old=send_test(&tx,3,"3old").await;
+            assert_eq!(send_test(&tx,4,"4song").await.await.unwrap(),"ready");
+            drop(old);
+            assert_eq!(send_test(&tx,3,"3new").await.await.unwrap(),"fresh");
+            drop(tx);
+            actor.await.unwrap().unwrap();
+        }).await.expect("search lane blocked");
     }
 
     #[tokio::test]
@@ -300,11 +371,15 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     let (play, commands) = tokio::sync::mpsc::channel::<String>(1);
     let (poll, states) = tokio::sync::mpsc::channel::<String>(1);
     let (browse, reads) = tokio::sync::mpsc::channel::<String>(1);
+    let (artist, artists) = tokio::sync::mpsc::channel::<String>(2);
+    let (track, tracks) = tokio::sync::mpsc::channel::<String>(2);
+    let (other, extras) = tokio::sync::mpsc::channel::<String>(2);
     let dispatch = async move {
         let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
         while let Some(line) = input.next_line().await? {
             let tx = match line.as_bytes().first() {
                 Some(b'0') => &play, Some(b'1') => &browse, Some(b'2') => &poll,
+                Some(b'3') => &artist, Some(b'4') => &track, Some(b'5') => &other,
                 _ => anyhow::bail!("Invalid session lane"),
             };
             tx.send(line).await.map_err(|_|anyhow::anyhow!("Channel closed"))?;
@@ -313,7 +388,12 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     };
     async fn worker(mut jobs: tokio::sync::mpsc::Receiver<String>,
                     output: &tokio::sync::Mutex<tokio::io::Stdout>) -> anyhow::Result<()> {
+    // Scoped to this helper and session, bounded to 16 responses per search worker.
+    let mut cache = std::collections::VecDeque::<(std::sync::Weak<SpotifySession>, String, std::time::Instant, Value)>::new();
     while let Some(line) = jobs.recv().await {
+        // A cancel arriving after a completed reply needs no second reply.
+        if line.len()==1 { continue; }
+        let searching = line.as_bytes()[0]>=b'3';
         type Request = (String, String, Vec<(String,String)>, Option<Value>);
         let (verb, path, pairs, body): Request = serde_json::from_str(&line[1..])?;
         let method = Method::from_bytes(verb.as_bytes())?;
@@ -335,8 +415,29 @@ pub async fn zero_serve() -> anyhow::Result<()> {
                 let session = live.clone();
                 tokio::spawn(async move { let _ = session.observer().await; });
             }
-            match Box::pin(run(&live, route, &query, body.as_ref())).await {
-                Ok(data) => Value::Object(serde_json::Map::from_iter([("data".to_owned(),data)])),
+            if searching {
+                cache.retain(|(session,_,at,_)| at.elapsed().as_secs()<90
+                    && session.ptr_eq(&std::sync::Arc::downgrade(&live)));
+                if let Some((_,_,_,data)) = cache.iter().find(|(_,key,_,_)| key==&line) {
+                    return json!({"data":data});
+                }
+            }
+            let work = Box::pin(run(&live, route, &query, body.as_ref()));
+            let result = if searching {
+                tokio::select! {
+                    biased;
+                    _ = jobs.recv() => return json!({"error":"Search superseded","code":499}),
+                    result = work => result,
+                }
+            } else { work.await };
+            match result {
+                Ok(data) => {
+                    if searching {
+                        if cache.len()>=16 { cache.pop_front(); }
+                        cache.push_back((std::sync::Arc::downgrade(&live),line.clone(),std::time::Instant::now(),data.clone()));
+                    }
+                    Value::Object(serde_json::Map::from_iter([("data".to_owned(),data)]))
+                },
                 Err(e) => {
                     let code = e.downcast_ref::<SpotifyApiError>().map(|x|x.status.as_u16()).unwrap_or(502);
                     json!({"error":"Spotatui session request failed.","code":code})
@@ -354,7 +455,7 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     }
     Ok(())
     }
-    tokio::try_join!(dispatch,worker(commands,&output),worker(reads,&output),worker(states,&output))?;
+    tokio::try_join!(dispatch,worker(commands,&output),worker(reads,&output),worker(states,&output),worker(artists,&output),worker(tracks,&output),worker(extras,&output))?;
     Ok(())
 }
 
@@ -822,6 +923,124 @@ edit('src/app.rs',
             ctx.request_repaint();
             ctx.request_repaint_after(Duration::from_millis(1800));
         }'''))
+
+# Search page zero is delivered in independent sections. Later pages keep
+# the original SearchMore pagination and serial checks.
+p=P('src/backend.rs')
+s=p.read_text()
+i=s.index('        // Splitting moves playlists',s.index('    fn search(&mut self, query: String, serial: u64)'))
+j=s.index('\n    }',i)
+s=s[:i]+'''        self.emit(Event::Api(Box::new(ApiResponse::SearchStarted {
+            query: query.clone(), serial, split: true,
+        })));
+        // The pinned session search implements these four types and playlists.
+        // It has no episode decoder, so do not start an unused desktop query.
+        for kind in ["artist", "track", "album", "show"] {
+            let task = self.dispatch(ApiRequest::SearchMore {
+                query: query.clone(), kind: kind.to_owned(), offset: 0, serial,
+            });
+            self.search_tasks.push(task);
+        }
+        let playlists = self.dispatch(ApiRequest::SearchPlaylists { query, serial });
+        self.search_tasks.push(playlists);'''+s[j:]
+p.write_text(s)
+p=P('src/app.rs')
+s=replace(p.read_text(),'const SEARCH_DEBOUNCE: Duration = Duration::from_millis(280);','const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);')
+s=replace(s,'    pub search: SearchState,','    flow_sections: u8,\n    pub search: SearchState,')
+s=replace(s,'            search: SearchState::default(),','            flow_sections: 0,\n            search: SearchState::default(),')
+s=replace(s,'        self.search.catalogue_pending = !query.is_empty();','        self.flow_sections = 0;\n        self.search.catalogue_pending = !query.is_empty();')
+s=replace(s,'                    self.search.playlists_pending = split;', '''                    self.search.playlists_pending = split;
+                    self.flow_sections = if split { 15 } else { 0 };''')
+i=s.index('            ApiResponse::SearchMore {')
+i=s.index('                if serial != self.search.serial',i)
+s=s[:i]+'''                if offset == 0 && self.flow_sections != 0 {
+                    if serial != self.search.serial || query != self.search.committed { return; }
+                    let bit = match kind.as_str() {
+                        "artist" => 1, "track" => 2, "album" => 4, "show" => 8,
+                        _ => return,
+                    };
+                    if self.flow_sections & bit == 0 { return; }
+                    self.flow_sections &= !bit;
+                    self.search.catalogue_pending = self.flow_sections != 0;
+                    match result {
+                        Ok(page) => {
+                            if let Some(tracks) = &page.tracks {
+                                self.request_contains(tracks.items.iter().map(|t|t.uri.clone()).collect());
+                            }
+                            if self.search.results_serial != serial || self.search.results.get().is_none() {
+                                self.search.results = Loadable::Loaded(Default::default());
+                                self.search.results_serial = serial;
+                                self.remember_search(&query);
+                            }
+                            if let Some(current) = self.search.results.get_mut() {
+                                match kind.as_str() {
+                                    "artist" => current.artists = page.artists,
+                                    "track" => current.tracks = page.tracks,
+                                    "album" => current.albums = page.albums,
+                                    "show" => current.shows = page.shows,
+                                    _ => unreachable!(),
+                                }
+                            }
+                        }
+                        Err(error) => self.search_failed(&kind, error),
+                    }
+                    return;
+                }
+'''+s[i:]
+i=s.index('                self.search.catalogue_pending = false;', s.index('            ApiResponse::Search {\n',i))
+s=s[:i]+'                self.flow_sections = 0;\n'+s[i:]
+anchor='    fn each_half_of_a_search_shows_as_it_arrives() {'
+s=replace(s,anchor,'''    fn zero_session_routes_search_sections() {
+        let mut app = test_app("flow-sections");
+        let old = searching(&mut app, "old");
+        let serial = searching(&mut app, "new");
+        let answer = |query: &str, serial, kind: &str| {
+            let mut page = crate::api::models::SearchResults::default();
+            match kind {
+                "artist" => page.artists = Some(Default::default()),
+                "album" => page.albums = Some(Default::default()),
+                "show" => page.shows = Some(Default::default()),
+                _ => page = catalogue_answer(),
+            }
+            ApiResponse::SearchMore { query: query.into(), serial, kind: kind.into(), offset: 0, result: Ok(page) }
+        };
+        app.handle_api(answer("old", old, "track"));
+        assert!(app.search.results.get().is_none());
+        app.handle_api(answer("new", serial, "artist"));
+        assert!(app.search.results.get().unwrap().artists.is_some());
+        assert!(app.search.catalogue_pending);
+        app.handle_api(ApiResponse::SearchPlaylists {
+            query: "new".into(), serial, result: Ok(search_page("p")),
+        });
+        for kind in ["track","artist","show","album"] { app.handle_api(answer("new", serial, kind)); }
+        let r = app.search.results.get().unwrap();
+        assert!(r.artists.is_some() && r.tracks.is_some() && r.playlists.is_some() && r.shows.is_some() && r.albums.is_some());
+        assert!(!app.search.catalogue_pending && !app.search.playlists_pending);
+        app.backend.shutdown();
+    }
+
+    #[test]
+'''+anchor)
+p.write_text(s)
+# Draw against the existing result pages, restoring them before pagination.
+p=P('src/ui/search.rs')
+s=p.read_text()
+i=s.index('    let results = match &app.search.results {')
+j=s.index('    if app.search.filter != SearchFilter::All {',i)
+render=s[i:j]
+render=replace(render,'    let results = match &app.search.results {','    let results = match source {')
+render=replace(render,'Loadable::Loaded(results) => results.clone(),','Loadable::Loaded(results) => results,')
+render=render.replace('ui, &results','ui, results')
+s=s[:i]+'''    let source = std::mem::replace(&mut app.search.results, Loadable::NotLoaded);
+    flow_draw_search(app, ui, &source, pending);
+    app.search.results = source;
+    if app.search.results.get().is_none_or(|r|r.is_empty()) { return; }
+'''+s[j:]
+i=s.index('fn recent(')
+s=s[:i]+'''fn flow_draw_search(app: &mut App, ui: &mut egui::Ui, source: &Loadable<SearchResults>, pending: bool) {
+    let palette = app.palette;
+'''+render+'}\n\n'+s[i:]
+p.write_text(s)
 
 p=P("src/updates.rs")
 s=p.read_text()
