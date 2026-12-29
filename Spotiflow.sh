@@ -62,18 +62,18 @@ print(tag[1:])')
 fi
 work=$(mktemp -d "$state/build.XXXXXXXX")
 cp "$self" "$work/Spotiflow.sh"
-if [[ ! -d "$state/baseline" ]]; then
+if [[ ! -d "$state/baseline-v2" ]]; then
   src="$HOME/spotifast"
   git clone --no-local --quiet "$src" "$work/baseline"
   grep -qx 'version = "0.19.0"' "$work/baseline/Cargo.toml"
-  git -C "$src" diff --binary HEAD -- src packaging/macos > "$work/local.patch"
+  git -C "$src" diff --binary HEAD -- Cargo.toml Cargo.lock src packaging/macos > "$work/local.patch"
   if [[ -s "$work/local.patch" ]]; then git -C "$work/baseline" apply "$work/local.patch"; fi
   if [[ -f "$src/src/api/catalog_cache.rs" ]]; then cp "$src/src/api/catalog_cache.rs" "$work/baseline/src/api/"; fi
-  git -C "$work/baseline" add -f src packaging/macos
+  git -C "$work/baseline" add -f Cargo.toml Cargo.lock src packaging/macos
   git -C "$work/baseline" diff --cached --binary HEAD > "$work/baseline/local.patch"
-  mv "$work/baseline" "$state/baseline"
+  mv "$work/baseline" "$state/baseline-v2"
 fi
-git clone -q --local "$state/baseline" "$work/source"
+git clone -q --local "$state/baseline-v2" "$work/source"
 cd "$work/source"
 if [[ "$version" != 0.19.0 ]]; then
   git fetch --no-tags https://github.com/crmne/spotifast.git "refs/tags/v$version"
@@ -85,7 +85,7 @@ if [[ "$version" != 0.19.0 ]]; then
   fi
 fi
 grep -Fxq "version = \"$version\"" Cargo.toml
-if [[ -s "$state/baseline/local.patch" ]]; then git apply --3way "$state/baseline/local.patch"; fi
+if [[ -s "$state/baseline-v2/local.patch" ]]; then git apply --3way "$state/baseline-v2/local.patch"; fi
 sat="$work/spotatui"
 git clone --depth 1 --branch v0.50.0 https://github.com/LargeModGames/spotatui.git "$sat"
 [[ "$(git -C "$sat" rev-parse HEAD)" == bad01e74b2de8d425ec821d1b84c05b12a3afa34 ]]
