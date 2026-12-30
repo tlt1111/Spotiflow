@@ -3,12 +3,22 @@ set -euo pipefail
 umask 077
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 mode=${1:-install}
-case "$mode" in librespot|install|rebuild|auto|manual|check|rollback) ;; *) exit 2;; esac
+case "$mode" in timing|compare|librespot|install|rebuild|auto|manual|check|rollback) ;; *) exit 2;; esac
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 state="$HOME/Developer/Spotiflow"
 logs="$HOME/Library/Logs/Spotiflow"
 dest="$HOME/Applications/Spotiflow.app"
 mkdir -p "$state" "$logs" "$HOME/Applications"
+if [[ "$mode" == timing || "$mode" == compare ]]; then
+  exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dest/Contents/Info.plist")
+  if [[ "$mode" == compare ]]; then export SPOTIFLOW_USE_HELPER=1; else unset SPOTIFLOW_USE_HELPER; fi
+  unset SPOTIFLOW_LIBRESPOT
+  echo "Timing $mode. Use Soloist and click a few playlist tracks. Quit with Command-Q."
+  SPOTIFLOW_TIMING=1 "$dest/Contents/MacOS/$exe" 2>&1 |
+    awk '/^Spotiflow ([0-9]+ ms: |direct play: |play: |selection to matching playing state: )/ {print; fflush()}' |
+    tee "$logs/play-$mode.log"
+  exit 0
+fi
 if [[ "$mode" == librespot ]]; then
   test -f "$dest/Contents/Resources/flow-native" || { echo "Rebuild first."; exit 1; }
   exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dest/Contents/Info.plist")
@@ -1215,6 +1225,110 @@ edit('src/backend.rs',
             }
             self.start_prerelease();'''))
 edit('src/app.rs',('        let flow_native = options.restore_sign_in','        '+mark('app initialization')+'        let flow_native = options.restore_sign_in'))
+
+# For an explicit playlist row, the local WebSocket lacks a skip_to field.
+# Use our verified existing Connect controller, retaining the playlist context.
+p=P("src/soloist/protocol.rs")
+s=p.read_text()
+s=replace(s,"    reads: Arc<tokio::sync::Mutex<()>>,",'''    reads: Arc<tokio::sync::Mutex<()>>,
+    flow_route_failed: Arc<AtomicBool>,
+    flow_picks: Arc<tokio::sync::Mutex<()>>,''')
+i=s.index('    pub async fn dispatch(')
+s=s[:i]+'''    fn flow_bound(&self, to: &str) -> bool {
+        let endpoint = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+        endpoint.port.is_some() && !to.is_empty() && to.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            && endpoint.device.as_ref().and_then(|d| d.id.as_deref()) == Some(to)
+            && !self.flow_route_failed.load(Ordering::Acquire)
+    }
+
+    fn flow_pick(request: &ApiRequest) -> Option<(&str, &crate::api::PlayRequest, bool)> {
+        let (to, p, shuffle) = match request {
+            ApiRequest::Remote { action: RemoteAction::Play, device_id: Some(id),
+                play: Some(p), .. } => (id, p, false),
+            ApiRequest::ShufflePlay { device_id: Some(id), play } => (id, play, true),
+            _ => return None,
+        };
+        let uri = p.context_uri.as_deref()?;
+        let id = uri.strip_prefix("spotify:playlist:").or_else(||uri.strip_prefix("spotify:album:"))?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !p.uris.is_empty() || p.position_ms != 0
+            || (p.offset_position.is_none() && p.offset_uri.is_none()) { return None; }
+        Some((to.as_str(), p, shuffle))
+    }
+
+    pub(crate) async fn flow_direct(&self, request: &ApiRequest,
+        session: &librespot_core::session::Session) -> Option<ApiResponse> {
+        let (to, p, shuffle) = Self::flow_pick(request)?;
+        if !self.flow_bound(to) || std::env::var_os("SPOTIFLOW_USE_HELPER").is_some() { return None; }
+        let body = crate::sonos::command_body(RemoteAction::Play, Some(p), 0, false, "")?;
+        let began = std::time::Instant::now();
+        let _pick = self.flow_picks.lock().await;
+        if !self.flow_bound(to) { return None; }
+        let queued = began.elapsed();
+        let sent = std::time::Instant::now();
+        // Never repeat a possibly delivered command. Subsequent clicks can use
+        // the original helper if this session cannot control the device.
+        let result = tokio::time::timeout(Duration::from_secs(4),
+            crate::sonos::command(session, to, &body)).await
+            .unwrap_or_else(|_| Err(ApiError::Network("Connect play timed out".into())));
+        if std::env::var_os("SPOTIFLOW_TIMING").is_some() {
+            eprintln!("Spotiflow direct play: queued {} ms, request {} ms, accepted {}",
+                queued.as_millis(), sent.elapsed().as_millis(), result.is_ok());
+        }
+        if result.is_err() {
+            self.flow_route_failed.store(true, Ordering::Release);
+        } else if shuffle && self.flow_bound(to) {
+            // Preserve explicit row selection before enabling shuffle.
+            if let Some(on) = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, true, "") {
+                let applied = tokio::time::timeout(Duration::from_secs(2),
+                    crate::sonos::command(session, to, &on)).await;
+                if !matches!(applied, Ok(Ok(()))) {
+                    self.flow_route_failed.store(true, Ordering::Release);
+                    log::warn!("Connect could not restore shuffle after selection");
+                }
+            }
+        }
+        Some(ApiResponse::Remote { action: RemoteAction::Play, result })
+    }
+
+'''+s[i:]
+anchor='    fn zero_session_routes_local_context() {'
+s=replace(s,anchor,'''    fn zero_session_routes_direct_pick() {
+        let c = Client::default();
+        let p = crate::api::PlayRequest::context("spotify:playlist:p");
+        assert!(Client::flow_pick(&remote_play(p.clone())).is_none());
+        assert!(Client::flow_pick(&remote(RemoteAction::Pause)).is_none());
+        let pick = remote_play(p.clone().starting_at_index(17));
+        let (to, selected, shuffle) = Client::flow_pick(&pick).unwrap();
+        assert!(!shuffle && !c.flow_bound(to));
+        c.listening(Some(1234));
+        c.bind(Some(Device { id: Some(to.to_owned()), ..Default::default() }));
+        assert!(c.flow_bound(to) && !c.flow_bound("phone"));
+        let body = crate::sonos::command_body(RemoteAction::Play, Some(selected), 0, false, "").unwrap();
+        assert_eq!(body["command"]["context"]["uri"], "spotify:playlist:p");
+        assert_eq!(body["command"]["options"]["skip_to"]["track_index"], 17);
+        let shuffled = ApiRequest::ShufflePlay {device_id: Some(to.to_owned()),
+            play:p.starting_at_uri("spotify:track:b")};
+        let (_, chosen, enabled) = Client::flow_pick(&shuffled).unwrap();
+        assert!(enabled);
+        let body = crate::sonos::command_body(RemoteAction::Play, Some(chosen), 0, false, "").unwrap();
+        assert_eq!(body["command"]["options"]["skip_to"]["track_uri"], "spotify:track:b");
+        c.flow_route_failed.store(true, Ordering::Release);
+        assert!(!c.flow_bound(to));
+    }
+
+    #[test]
+'''+anchor)
+p.write_text(s)
+edit('src/backend.rs',('                    if let Some(soloist) = soloist && let Some(response) = soloist.dispatch(&request).await {','''                    if let Some(client) = soloist.as_ref()
+                        && matches!(&request, ApiRequest::Remote { action: RemoteAction::Play, play: Some(_), .. } | ApiRequest::ShufflePlay { .. })
+                        && let Some(local) = engine.as_deref()
+                        && same_account(&local.session().username(), api.account().as_ref())
+                        && let Some(response) = client.flow_direct(&request, local.session()).await
+                    {
+                        return (response, Vec::new());
+                    }
+                    if let Some(soloist) = soloist && let Some(response) = soloist.dispatch(&request).await {'''))
 
 p=P("src/updates.rs")
 s=p.read_text()
