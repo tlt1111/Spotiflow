@@ -13,6 +13,19 @@ if [[ "$mode" == timing || "$mode" == compare ]]; then
   exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dest/Contents/Info.plist")
   if [[ "$mode" == compare ]]; then export SPOTIFLOW_USE_HELPER=1; else unset SPOTIFLOW_USE_HELPER; fi
   unset SPOTIFLOW_LIBRESPOT
+  if codesign --verify --deep --strict "$dest" 2>/dev/null; then
+    echo "Installed app signature verified."
+  else
+    echo "Installed app signature check failed. Stopping."
+    exit 1
+  fi
+  for part in "$dest" "$dest/Contents/MacOS/session-helper"; do
+    if codesign -dv "$part" 2>&1 | grep -Fx 'Authority=Spotifast Local Signing' >/dev/null; then
+      echo "${part##*/} uses Spotifast Local Signing"
+    else
+      echo "${part##*/} uses another signing identity or ad hoc signing"
+    fi
+  done
   echo "Timing $mode. Use Soloist and click a few playlist tracks. Quit with Command-Q."
   SPOTIFLOW_TIMING=1 "$dest/Contents/MacOS/$exe" 2>&1 |
     awk '/^Spotiflow ([0-9]+ ms: |direct play: |play: |selection to matching playing state: )/ {
@@ -1445,6 +1458,107 @@ s=replace(s,'        let previous = install::saved(&root, "current.json").await;
 s=replace(s,'    let (mut child, bond) = owned::spawn(command).await.context(Failure::NotReady)?;', '    '+mark('Soloist launch')+'    let (mut child, bond) = owned::spawn(command).await.context(Failure::NotReady)?;')
 s=replace(s,'        client.listening(Some(port));','        '+mark('Soloist control ready')+'        client.listening(Some(port));')
 s=replace(s,'const PORT_FALLBACK: Duration = Duration::from_millis(250);','const PORT_FALLBACK: Duration = Duration::from_millis(50);')
+p.write_text(s)
+
+# Timing records only fixed labels, never credential values or device identifiers.
+p=P('src/credentials.rs')
+s=p.read_text()
+s=replace(s,'impl Lease {','''impl Lease {
+    fn flow_trace(&self, stage: &'static str) {
+        if std::env::var_os("SPOTIFLOW_TIMING").is_some() {
+            eprintln!("Spotiflow {} ms: credential {} {}", '''+stamp+''', self.slot.name(), stage);
+        }
+    }''')
+s=replace(s,'    pub async fn load(&self) -> Result<Loaded, Error> {\n        self.request(true, |lease, backend| {','''    pub async fn load(&self) -> Result<Loaded, Error> {
+        self.flow_trace("queued");
+        let result = self.request(true, |lease, backend| {
+            lease.flow_trace("worker started");''')
+s=replace(s,'            let existing = backend.read(&lease.key());','''            lease.flow_trace("read started");
+            let existing = backend.read(&lease.key());
+            lease.flow_trace("read returned");''')
+s=replace(s,'        .await\n    }\n\n    fn save_inner','''        .await;
+        self.flow_trace(match &result {
+            Ok(v) if v.grant.is_some() => "restored",
+            Ok(_) => "absent",
+            Err(Error::Timeout) => "timed out",
+            Err(_) => "failed",
+        });
+        result
+    }
+
+    fn save_inner''')
+s=replace(s,'        backend.write(&self.key(), &bytes)?;', '''        self.flow_trace("write started");
+        let written = backend.write(&self.key(), &bytes);
+        self.flow_trace(if written.is_ok() { "write done" } else { "write failed" });
+        written?;''')
+p.write_text(s)
+p=P('src/soloist/mod.rs')
+s=p.read_text()
+for anchor,label in [
+('                (trial, build, current)\n','Soloist build lookup complete'),
+('        let data = account_dir(&dirs, &account);','Soloist key ready'),
+('        let build = match build {','Soloist directories ready'),
+('                let build = install::download(&root, &http, &|received, total| {','Soloist download started'),
+('    let keep = install::kept(&root, &build).await;','Soloist housekeeping started'),
+('    let mut expired_retries = 0;','Soloist housekeeping done'),
+('    for file in ["ws.addr", "ws.port"] {','Soloist process preparation'),
+('        reclaim(&builds, &account);','Soloist previous process check'),
+('        quality::apply(&account, &prefs);','Soloist previous process check done'),
+('    let bridge = if routes {','Soloist audio bridge preparation'),
+('    let mut command = tokio::process::Command::new(build.path(root));','Soloist audio bridge check done')]:
+    s=replace(s,anchor,'        '+mark(label)+anchor)
+p.write_text(s)
+p=P('src/backend.rs')
+s=p.read_text()
+anchor='                    if let Some(client) = soloist.as_ref()\n                        && matches!(&request, ApiRequest::Remote { action: RemoteAction::Play, play: Some(_), .. } | ApiRequest::ShufflePlay { .. })'
+s=replace(s,anchor,'''                    if matches!(&request, ApiRequest::Remote { action: RemoteAction::Play, play: Some(_), .. } | ApiRequest::ShufflePlay { .. })
+                        && std::env::var_os("SPOTIFLOW_TIMING").is_some()
+                    {
+                        if let Some(client) = soloist.as_ref() {
+                            client.flow_trace_pick(&request);
+                        } else { '''+mark("direct unavailable - no account-bound Soloist")+''' }
+                        match engine.as_deref() {
+                            None => { '''+mark("direct unavailable - no local engine")+''' }
+                            Some(local) if !same_account(&local.session().username(), api.account().as_ref()) => {
+                                '''+mark("direct unavailable - session account check")+'''
+                            }
+                            Some(_) => { '''+mark("direct session matched")+''' }
+                        }
+                    }
+'''+anchor)
+p.write_text(s)
+p=P('src/soloist/protocol.rs')
+s=p.read_text()
+anchor='    pub(crate) async fn flow_direct(&self, request: &ApiRequest,'
+s=replace(s,anchor,'''    pub(crate) fn flow_trace_pick(&self, request: &ApiRequest) {
+        let reason = if std::env::var_os("SPOTIFLOW_USE_HELPER").is_some() {
+            "comparison mode"
+        } else if let Some((to, _, _)) = Self::flow_pick(request) {
+            if self.flow_route_failed.load(Ordering::Acquire) { "previous command failed" }
+            else if self.flow_bound(to) { "eligible playlist or album" }
+            else { "device or control port unmatched" }
+        } else {
+            match request {
+                ApiRequest::Remote { device_id: None, .. } | ApiRequest::ShufflePlay { device_id: None, .. } => "no target",
+                ApiRequest::Remote { play: Some(p), .. } | ApiRequest::ShufflePlay { play: p, .. } => {
+                    if !p.uris.is_empty() { "explicit track list" }
+                    else if p.position_ms != 0 { "nonzero position" }
+                    else if p.offset_position.is_none() && p.offset_uri.is_none() { "no offset" }
+                    else { "other context" }
+                }
+                _ => "other request",
+            }
+        };
+        eprintln!("Spotiflow {} ms: direct pick - {}", '''+stamp+''', reason);
+    }
+
+'''+anchor)
+s=replace(s,'        let body = crate::sonos::command_body(RemoteAction::Play, Some(p), 0, false, "")?;', '''        let Some(body) = crate::sonos::command_body(RemoteAction::Play, Some(p), 0, false, "") else {
+            '''+mark("direct unavailable - command unsupported")+'''            return None;
+        };''')
+s=replace(s,'        if !self.flow_bound(to) { return None; }','''        if !self.flow_bound(to) {
+            '''+mark("direct unavailable - binding changed while queued")+'''            return None;
+        }''')
 p.write_text(s)
 
 p=P("src/updates.rs")
