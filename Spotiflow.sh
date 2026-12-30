@@ -13,11 +13,7 @@ if [[ "$mode" == quick || "$mode" == timing || "$mode" == compare ]]; then
   exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dest/Contents/Info.plist")
   if [[ "$mode" == compare ]]; then export SPOTIFLOW_USE_HELPER=1; else unset SPOTIFLOW_USE_HELPER; fi
   unset SPOTIFLOW_LIBRESPOT SPOTIFLOW_SINGLE_TEST
-  if [[ "$mode" == quick ]]; then
-    test -f "$dest/Contents/Resources/flow-quick" || { echo "Rebuild first."; exit 1; }
-    echo "Single-track test only. Turn shuffle off. Eligible clicks may replace the queue and will not keep playlist order. Quit and open normally to restore regular controls."
-    export SPOTIFLOW_SINGLE_TEST=1
-  fi
+  if [[ "$mode" == quick ]]; then echo "Using playlist-preserving timing mode."; mode=timing; fi
   if codesign --verify --deep --strict "$dest" 2>/dev/null; then
     echo "Installed app signature verified."
   else
@@ -25,7 +21,7 @@ if [[ "$mode" == quick || "$mode" == timing || "$mode" == compare ]]; then
     exit 1
   fi
   for part in "$dest" "$dest/Contents/MacOS/session-helper"; do
-    if codesign -dv "$part" 2>&1 | grep -Fx 'Authority=Spotifast Local Signing' >/dev/null; then
+    if codesign -d --verbose=4 "$part" 2>&1 | grep -Fx 'Authority=Spotifast Local Signing' >/dev/null; then
       echo "${part##*/} uses Spotifast Local Signing"
     else
       echo "${part##*/} uses another signing identity or ad hoc signing"
@@ -33,7 +29,7 @@ if [[ "$mode" == quick || "$mode" == timing || "$mode" == compare ]]; then
   done
   echo "Timing $mode. Use Soloist and click a few playlist tracks. Quit with Command-Q."
   SPOTIFLOW_TIMING=1 "$dest/Contents/MacOS/$exe" 2>&1 |
-    awk '/^Spotiflow ([0-9]+ ms: |direct play: |local play: |play: |selection to matching playing state: )/ {
+    awk '/^Spotiflow ([0-9]+ ms: |direct play: |art: |rows: |play: |selection to matching playing state: )/ {
       if ($2 ~ /^[0-9]+$/) {
         if (!start) start=$2
         printf "+%.0f ms  %s\n", $2-start, substr($0,index($0,"ms: ")+4)
@@ -1579,15 +1575,7 @@ s=p.read_text()
 s=replace(s,'    flow_picks: Arc<tokio::sync::Mutex<()>>,','''    flow_picks: Arc<tokio::sync::Mutex<()>>,
     flow_priority: Arc<std::sync::Mutex<Option<std::time::Instant>>>,''')
 a='    pub(crate) async fn flow_direct(&self, request: &ApiRequest,'
-s=replace(s,a,'''    fn flow_single(request: &ApiRequest) -> Option<&str> {
-        let (_, p, shuffle) = Self::flow_pick(request)?;
-        if shuffle || p.offset_position.is_some() { return None; }
-        let uri = p.offset_uri.as_deref()?;
-        let id = uri.strip_prefix("spotify:track:")?;
-        (id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(uri)
-    }
-
-    fn flow_remaining(since: Option<std::time::Instant>, now: std::time::Instant) -> Duration {
+s=replace(s,a,'''    fn flow_remaining(since: Option<std::time::Instant>, now: std::time::Instant) -> Duration {
         since.map_or(Duration::ZERO, |start| Duration::from_millis(300)
             .saturating_sub(now.saturating_duration_since(start)))
     }
@@ -1609,41 +1597,8 @@ s=replace(s,a,'''    fn flow_single(request: &ApiRequest) -> Option<&str> {
     }
 
 '''+a)
-a='        let queued = began.elapsed();'
-s=replace(s,a,'''        // Per-launch experiment only. A local track URI has no playlist
-        // continuation. Never substitute it for shuffle, duplicates or seeks.
-        if std::env::var_os("SPOTIFLOW_SINGLE_TEST").is_some()
-            && std::env::var_os("SPOTIFLOW_TIMING").is_some()
-            && let Some(uri) = Self::flow_single(request)
-        {
-            let _serial = self.serial.lock().await;
-            let port = {
-                let ep = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
-                if ep.device.as_ref().and_then(|d| d.id.as_deref()) != Some(to) { return None; }
-                ep.port?
-            };
-            let sent = std::time::Instant::now();
-            '''+mark('local single-track dispatch')+'''
-            let result = self.rpc_unlocked(port, json!({"command": "play", "uri": uri}), None)
-                .await.map(drop).map_err(failure);
-            eprintln!("Spotiflow local play: queued {} ms, request {} ms, accepted {}",
-                sent.duration_since(began).as_millis(), sent.elapsed().as_millis(), result.is_ok());
-            // An acknowledgement can be lost even after playback started.
-            // Never retry through a second path on an ambiguous failure.
-            return Some(ApiResponse::Remote { action: RemoteAction::Play, result });
-        }
-'''+a)
 a='    fn zero_session_routes_direct_pick() {'
-s=replace(s,a,'''    fn zero_session_routes_single_test() {
-        let uri = "spotify:track:0123456789012345678901";
-        let p = crate::api::PlayRequest::context("spotify:playlist:p");
-        let selected = remote_play(p.clone().starting_at_uri(uri));
-        assert_eq!(Client::flow_single(&selected), Some(uri));
-        assert_eq!(Client::flow_single(&remote_play(p.clone().starting_at_index(1))), None);
-        assert_eq!(Client::flow_single(&remote_play(p.clone().starting_at_uri("spotify:track:bad"))), None);
-        assert_eq!(Client::flow_single(&ApiRequest::ShufflePlay {
-            device_id: Some("soloist".into()), play: p.starting_at_uri(uri)
-        }), None);
+s=replace(s,a,'''    fn zero_session_routes_priority_window() {
         let t = std::time::Instant::now();
         assert_eq!(Client::flow_remaining(None, t), Duration::ZERO);
         assert_eq!(Client::flow_remaining(Some(t), t + Duration::from_millis(190)), Duration::from_millis(110));
@@ -1680,6 +1635,116 @@ s=replace(s,a,'''                        let mut flow_started = false;
 s=replace(s,'if matches!(kind, "track_changed" | "playback_changed" |','if flow_started || matches!(kind, "track_changed" | "playback_changed" |')
 s=replace(s,'if kind == "track_changed" || changed.elapsed() >= Duration::from_millis(400) {','if flow_started || kind == "track_changed" || changed.elapsed() >= Duration::from_millis(400) {')
 s=replace(s,'            (watch.notify)(Update::Stream(Some(stream)));','            '+mark("Soloist stream format identified")+'            (watch.notify)(Update::Stream(Some(stream)));')
+p.write_text(s)
+
+# Keep on-disk entries and the source playlist. Only trim reproducible UI data.
+p=P('src/images.rs')
+s=p.read_text()
+s=replace(s,'const HELD_BYTES: usize = 64 * 1024 * 1024;', '''const HELD_BYTES: usize = 64 * 1024 * 1024;
+const FLOW_ART_TARGET: usize = 24 * 1024 * 1024;
+const FLOW_ART_BATCH: u64 = 8 * 1024 * 1024;
+
+fn flow_art_limit(held: &[(String, Instant, usize)]) -> usize {
+    // Measure from the latest use, so an idle window keeps its visible art.
+    let Some(newest) = held.iter().map(|x| x.1).max() else { return FLOW_ART_TARGET };
+    let active = held.iter().filter(|x| newest.saturating_duration_since(x.1)
+        <= Duration::from_millis(600)).map(|x| x.2).sum::<usize>();
+    active.clamp(FLOW_ART_TARGET, HELD_BYTES)
+}
+
+fn flow_art_delay(until: Option<Instant>, now: Instant) -> Duration {
+    until.map_or(Duration::ZERO, |end| end.saturating_duration_since(now))
+}''')
+s=replace(s,'struct Inner {','''struct Inner {
+    new_art: AtomicU64,
+    downloads: tokio::sync::Semaphore,
+    soft_jobs: tokio::sync::Semaphore,
+    yield_art_until: Mutex<Option<Instant>>,''')
+s=replace(s,'            inner: Arc::new(Inner {','''            inner: Arc::new(Inner {
+                new_art: AtomicU64::new(0),
+                downloads: tokio::sync::Semaphore::new(6),
+                soft_jobs: tokio::sync::Semaphore::new(2),
+                yield_art_until: Mutex::new(None),''')
+s=replace(s,'impl ArtLoader {','''impl ArtLoader {
+    pub(crate) fn flow_prioritize_play(&self) {
+        *self.inner.yield_art_until.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Instant::now() + Duration::from_millis(450));
+    }
+    pub(crate) fn flow_art_due(&self) -> bool {
+        self.inner.new_art.load(Ordering::Relaxed) >= FLOW_ART_BATCH
+    }''')
+s=replace(s,'        textures.entry(url.to_string()).or_default().insert(','''        self.inner.new_art.fetch_add(texture_bytes(width, height) as u64, Ordering::Relaxed);
+        textures.entry(url.to_string()).or_default().insert(''')
+s=replace(s,'    pub fn evict(&self, ctx: &egui::Context) {','''    pub fn evict(&self, ctx: &egui::Context) {
+        self.inner.new_art.swap(0, Ordering::Relaxed);''')
+s=replace(s,'                        held.push((url.clone(), *last_used, *retained + scaled));','''                        let latest = textures.get(url)
+                            .and_then(|copies| copies.values().map(|c| c.painted).max())
+                            .map_or(*last_used, |at| at.max(*last_used));
+                        held.push((url.clone(), latest, *retained + scaled));''')
+s=replace(s,'            failed.extend(over_budget(held, HELD_BYTES));','''            let budget = flow_art_limit(&held);
+            if std::env::var_os("SPOTIFLOW_TIMING").is_some() {
+                let total = held.iter().map(|x| x.2).sum::<usize>();
+                eprintln!("Spotiflow art: {} KiB before trim, target {} KiB, {} entries",
+                    total / 1024, budget / 1024, held.len());
+            }
+            failed.extend(over_budget(held, budget));''')
+s=replace(s,'                let discarded = self.discarded(url);','''                // This branch only runs on a disk miss. Never delay playback
+                // or wait on the UI thread. Existing transfers may finish.
+                let _slot = self.downloads.acquire().await.map_err(|e| e.to_string())?;
+                let until = *self.yield_art_until.lock().unwrap_or_else(|p| p.into_inner());
+                let delay = flow_art_delay(until, Instant::now());
+                if !delay.is_zero() { tokio::time::sleep(delay).await; }
+                let discarded = self.discarded(url);''')
+# Keep the existing safety cap when a large grid is visible. Trim only
+# older blurred copies after new results arrive, never on each frame.
+a='                let texture =\n                    ctx.load_texture("softened-cover", image, egui::TextureOptions::LINEAR);'
+s=replace(s,a,"""                if self.textures.len() >= 32 {
+                    let now = Instant::now();
+                    self.textures.retain(|_, cover|
+                        now.saturating_duration_since(cover.last_used) < Duration::from_secs(3));
+                }
+"""+a)
+s=replace(s,'            let result = match inner.fetch(&ready_uri).await {','''            // Limit transient full-size decodes as well as retained thumbnails.
+            let _job = inner.soft_jobs.acquire().await.expect("private semaphore stays open");
+            let result = match inner.fetch(&ready_uri).await {''')
+a='    fn large_covers_evict_using_texture_sizes() {'
+s=replace(s,a,'''    fn zero_session_routes_art_budget() {
+        let t = Instant::now();
+        let mib = 1024 * 1024;
+        let old = t;
+        let current = t + Duration::from_secs(2);
+        let mut held = vec![("old".into(), old, 22*mib), ("current".into(), current, 20*mib)];
+        assert_eq!(flow_art_limit(&held), 24*mib);
+        held.push(("current2".into(), current, 16*mib));
+        let budget = flow_art_limit(&held);
+        assert_eq!(budget, 36*mib);
+        assert_eq!(over_budget(held.clone(), budget), vec!["old"]);
+        held.push(("more".into(), current, 35*mib));
+        assert_eq!(flow_art_limit(&held), HELD_BYTES);
+        assert_eq!(flow_art_limit(&[]), FLOW_ART_TARGET);
+        assert!(flow_art_delay(None, current).is_zero());
+        assert!(flow_art_delay(Some(old), current).is_zero());
+        assert_eq!(flow_art_delay(Some(current), old), Duration::from_secs(2));
+    }
+
+    #[test]
+'''+a)
+p.write_text(s)
+p=P('src/app.rs')
+s=p.read_text()
+s=replace(s,'    fn set_play_pending(&mut self, keys: Vec<String>) {','''    fn set_play_pending(&mut self, keys: Vec<String>) {
+        self.backend.art().flow_prioritize_play();''')
+s=replace(s,'            self.eviction_owed = true;','''            self.eviction_owed = true;
+            if self.backend.art().flow_art_due() && !self.flow_row_starting() {
+                self.backend.art().evict(ctx);
+            }''')
+s=replace(s,'        self.retain_table_rows(&current);','''        self.retain_table_rows(&current);
+        // Trim only large inactive row copies. Keep the playlist data,
+        // current table and queue, and leave the disk cache alone.
+        self.table_rows.retain(|page, rows| page == &current || rows.retained_bytes() <= 2 * 1024 * 1024);
+        if std::env::var_os("SPOTIFLOW_TIMING").is_some() {
+            eprintln!("Spotiflow rows: {} KiB retained", self.table_rows_retained_bytes()/1024);
+        }''')
 p.write_text(s)
 
 p=P("src/updates.rs")
@@ -1736,7 +1801,7 @@ codesign --force --sign "$identity" "$app/Contents/MacOS/session-helper"
 resources="$app/Contents/Resources"
 cp "$work/Spotiflow.sh" "$resources/"
 echo "$version" > "$resources/flow-version"
-touch "$resources/flow-native" "$resources/flow-quick"
+touch "$resources/flow-native"
 for key in CFBundleName CFBundleDisplayName; do
   /usr/libexec/PlistBuddy -c "Set :$key Spotiflow" "$app/Contents/Info.plist" || /usr/libexec/PlistBuddy -c "Add :$key string Spotiflow" "$app/Contents/Info.plist"
 done
