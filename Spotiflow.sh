@@ -3,12 +3,20 @@ set -euo pipefail
 umask 077
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 mode=${1:-install}
-case "$mode" in install|rebuild|auto|manual|check|rollback) ;; *) exit 2;; esac
+case "$mode" in librespot|install|rebuild|auto|manual|check|rollback) ;; *) exit 2;; esac
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 state="$HOME/Developer/Spotiflow"
 logs="$HOME/Library/Logs/Spotiflow"
 dest="$HOME/Applications/Spotiflow.app"
 mkdir -p "$state" "$logs" "$HOME/Applications"
+if [[ "$mode" == librespot ]]; then
+  test -f "$dest/Contents/Resources/flow-native" || { echo "Rebuild first."; exit 1; }
+  exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dest/Contents/Info.plist")
+  echo "Starting Spotiflow with built-in playback. Only timing labels are printed."
+  SPOTIFLOW_LIBRESPOT=1 SPOTIFLOW_TIMING=1 "$dest/Contents/MacOS/$exe" 2>&1 |
+    awk '/^Spotiflow [0-9]+ ms: / {print; fflush()}' | tee "$logs/native-timing.log"
+  exit 0
+fi
 if ! mkdir "$state/lock" 2>/dev/null; then echo "Another build or stale lock at $state/lock"; exit 1; fi
 log="$logs/$(date +%Y%m%d-%H%M%S).log"
 notify(){ echo "$1"; /usr/bin/osascript -e "display notification \"$1\" with title \"Spotiflow\"" || true; }
@@ -1042,6 +1050,172 @@ s=s[:i]+'''fn flow_draw_search(app: &mut App, ui: &mut egui::Ui, source: &Loadab
 '''+render+'}\n\n'+s[i:]
 p.write_text(s)
 
+# Native playback uses the existing account-bound engine. An explicit launch
+# switches once, before authentication can spawn Soloist. Normal opens respect Settings.
+p=P('src/app.rs')
+s=p.read_text()
+s=replace(s,'        let milkdrop_backdrop = settings.lyrics_milkdrop;', '''        let flow_native = options.restore_sign_in
+            && std::env::var("SPOTIFLOW_LIBRESPOT").as_deref() == Ok("1");
+        if flow_native { settings.soloist_enabled = false; }
+        let milkdrop_backdrop = settings.lyrics_milkdrop;''')
+s=replace(s,'            settings_dirty: false,','            settings_dirty: flow_native,')
+s=replace(s,'        let soloist_onboarding = session.soloist_onboarding.restore(settings.soloist_enabled);','''        let soloist_onboarding = if flow_native {
+            crate::settings::SoloistOnboarding::Complete
+        } else { session.soloist_onboarding.restore(settings.soloist_enabled) };''')
+s=replace(s,'            session_dirty: false,','            session_dirty: flow_native,')
+# Never double-submit a grant when UseBuiltInPlayer delegates to SetSoloist.
+s=replace(s,'''                if self.settings.soloist_enabled {
+                    self.apply(Action::SetSoloist(false), ctx);
+                }
+                self.soloist_onboarding = crate::settings::SoloistOnboarding::Complete;
+                self.save_session();
+                self.apply(Action::EnablePlayback, ctx);''','''                if self.settings.soloist_enabled {
+                    self.apply(Action::SetSoloist(false), ctx);
+                } else {
+                    self.soloist_onboarding = crate::settings::SoloistOnboarding::Complete;
+                    self.save_session();
+                    self.apply(Action::EnablePlayback, ctx);
+                }''')
+s=replace(s,'            }\n            Action::RetrySoloist => {','''                if !enabled {
+                    self.soloist_onboarding = crate::settings::SoloistOnboarding::Complete;
+                    self.save_session();
+                    if self.is_connected() { self.apply(Action::EnablePlayback, ctx); }
+                }
+            }
+            Action::RetrySoloist => {''')
+# Retired Connect devices can remain in Spotify's next snapshot.
+s=replace(s,'    pub soloist_device_id: Option<String>,','''    pub soloist_device_id: Option<String>,
+    flow_retired: Option<(String, Instant)>,''')
+s=replace(s,'            soloist_device_id: None,','            soloist_device_id: None,\n            flow_retired: None,')
+s=replace(s,'''                self.clear_soloist_target();
+                self.queued_play = None;''','''                self.flow_retired = if enabled { None } else {
+                    self.soloist_device_id.clone().map(|id| (id, Instant::now()))
+                };
+                self.clear_soloist_target();
+                self.queued_play = None;''')
+s=replace(s,'    fn remote_elsewhere(&self) -> Option<&RemoteSnapshot> {','''    fn flow_retired_device(&self, id: Option<&str>) -> bool {
+        self.flow_retired.as_ref().is_some_and(|(old, at)|
+            Some(old.as_str()) == id && at.elapsed() < Duration::from_secs(15))
+    }
+
+    fn remote_elsewhere(&self) -> Option<&RemoteSnapshot> {''')
+s=replace(s,'            !is_local && (remote.state.is_playing || remote.state.item.is_some())','''            !is_local && !self.flow_retired_device(device.and_then(|d| d.id.as_deref()))
+                && (remote.state.is_playing || remote.state.item.is_some())''')
+s=replace(s,'            && Some(selected.as_str()) != self.local_device_id.as_deref()','''            && Some(selected.as_str()) != self.local_device_id.as_deref()
+            && !self.flow_retired_device(Some(selected.as_str()))''')
+s=replace(s,'            Action::Transfer(device_id) => {\n                // The listener','            Action::Transfer(device_id) => {\n                self.flow_retired = None;\n                // The listener')
+s=replace(s,'    fn reset_data(&mut self) {','    fn reset_data(&mut self) {\n        self.flow_retired = None;')
+# Move the URI vector instead of cloning every String for a local queue.
+s=replace(s,'                let mut load = local_load(&request, shuffle);','''                '''+mark('librespot dispatch')+'''                let mut load = flow_owned_load(request, shuffle);''')
+s=replace(s,'fn local_load(request: &PlayRequest, shuffle: bool) -> LoadSpec {','''#[cfg(test)]
+fn local_load(request: &PlayRequest, shuffle: bool) -> LoadSpec {
+    flow_owned_load(request.clone(), shuffle)
+}
+
+fn flow_owned_load(mut request: PlayRequest, shuffle: bool) -> LoadSpec {''')
+a=s.index('fn flow_owned_load(')
+b=s.index('/// What autoplay follows',a)
+s=s[:a]+s[a:b].replace('request.uris[0].clone()', 'request.uris.remove(0)').replace('request.context_uri.clone()', 'request.context_uri').replace('request.uris.clone()', 'request.uris').replace('request.offset_uri.clone()', 'request.offset_uri')+s[b:]
+s=replace(s,'    fn handle_local(&mut self, state: LocalState) {','''    fn handle_local(&mut self, state: LocalState) {
+        if !self.settings.soloist_enabled {
+            if state.error.is_some() {
+                self.flow_row_at = None;
+                if state.error.as_deref() == Some(crate::player::AUDIO_KEY_REFUSED) {
+                    '''+mark('librespot audio key refused')+'''
+                } else { '''+mark('librespot player error')+''' }
+            } else if state.playback == Playback::Playing && !state.loading
+                && (self.local.playback != Playback::Playing || self.local.loading
+                    || self.local.track_sequence != state.track_sequence) {
+                '''+mark('librespot reported playing')+'''
+            }
+        }''')
+s=replace(s,'                let became_ready = !self.local_ready;', '                '+mark('librespot connected')+'                let became_ready = !self.local_ready;')
+anchor='    fn listening_on_soloist(name: &str) -> (egui::Context, App) {'
+s=replace(s,anchor,'''    #[test]
+    fn zero_session_routes_native_switch() {
+        let (ctx, mut app) = listening_on_soloist("flow-native");
+        app.local_ready = true;
+        app.local.connected = true;
+        app.local_device_id = Some("mac".into());
+        app.apply(Action::SetSoloist(false), &ctx);
+        assert!(!app.soloist_waiting());
+        app.selected_device = Some("own".into());
+        assert_eq!(app.target(), Target::Local);
+        app.backend.take_player_commands();
+        app.play_request(PlayRequest::tracks(vec!["spotify:track:a".into()]), false);
+        assert!(app.backend.take_player_commands().iter().any(|cmd|
+            matches!(cmd, PlayerCommand::Load(spec) if spec.context_uri.as_deref() == Some("spotify:track:a"))));
+        app.handle_local(local_refusal(1));
+        assert!(app.audio_key_banner);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn zero_session_routes_native_queue() {
+        let mut request = PlayRequest::tracks(vec!["spotify:track:a".into(), "spotify:track:b".into()]);
+        request.offset_position = Some(1);
+        let ptr = request.uris.as_ptr();
+        let load = flow_owned_load(request, true);
+        assert_eq!(load.uris.as_ptr(), ptr);
+        assert_eq!(load.offset_index, Some(1));
+        assert!(load.shuffle.is_none());
+    }
+
+'''+anchor)
+p.write_text(s)
+# An explicit native trial can start without a saved playback grant. Request
+# the standard browser grant only on a user play action and never on startup.
+edit('src/app.rs',
+('    flow_retired: Option<(String, Instant)>,','    flow_retired: Option<(String, Instant)>,\n    flow_native_trial: bool,'),
+('            flow_retired: None,','            flow_retired: None,\n            flow_native_trial: flow_native,'),
+('        // Covers buttons, row double-clicks, keyboard/media shortcuts and IPC','''        if self.flow_native_trial && !self.settings.soloist_enabled && self.is_connected()
+            && !self.local_ready && matches!(self.local_playback, LocalPlayback::Unavailable)
+            && matches!(&action, Action::PlayContext { .. } | Action::PlayUris { .. }
+                | Action::PlayFromRow { .. } | Action::ShufflePlay(_))
+            && matches!(self.target(), Target::Remote(None)) && self.remote_elsewhere().is_none()
+        {
+            self.flow_native_trial = false;
+            self.apply(Action::EnablePlayback, ctx);
+        }
+        // Covers buttons, row double-clicks, keyboard/media shortcuts and IPC'''),
+('    fn handle_playback(&mut self, status: LocalPlayback) {','''    fn handle_playback(&mut self, status: LocalPlayback) {
+        if matches!(&status, LocalPlayback::Failed(_)) {
+            '''+mark('librespot connection failed')+'''
+        }
+        if matches!(&status, LocalPlayback::Ready { .. }) { self.flow_native_trial = false; }'''),
+('            Target::Remote(device_id) => {\n                self.queued_play = None;\n                self.note_playback_choice(device_id.as_deref());\n                // Soloist cannot load','''            Target::Remote(device_id) => {
+                '''+mark('remote device selected')+'''                self.queued_play = None;
+                self.note_playback_choice(device_id.as_deref());
+                // Soloist cannot load'''))
+# Avoid racing a successful automatic reconnect with a new browser request.
+edit('src/backend.rs',
+('                Command::AuthorizePlayback => self.authorize_playback(),','''                Command::AuthorizePlayback if self.engine.is_some() => {}
+                Command::AuthorizePlayback => self.authorize_playback(),'''),
+('            let cache = match config.open_cache() {','''            // A disk audio cache can take time to enumerate. Do not block
+            // Tokio workers serving the browser and control channel.
+            let opened = if config.audio_cache_dir.is_some() {
+                let disk = config.clone();
+                tokio::task::spawn_blocking(move || disk.open_cache()).await
+                    .map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()))
+            } else { config.open_cache().map_err(|e| e.to_string()) };
+            let cache = match opened {'''))
+edit('src/backend.rs',
+('    authorize_if_rejected: bool,','    flow_authorize_pending: bool,\n    authorize_if_rejected: bool,'),
+('            authorize_if_rejected: false,','            flow_authorize_pending: false,\n            authorize_if_rejected: false,'),
+('    fn sign_out(&mut self) {','    fn sign_out(&mut self) {\n        self.flow_authorize_pending = false;'),
+('                Command::AuthorizePlayback => self.authorize_playback(),','''                Command::AuthorizePlayback if self.restore_pending[CredentialSlot::Playback.index()] => {
+                    self.flow_authorize_pending = true;
+                }
+                Command::AuthorizePlayback => self.authorize_playback(),'''),
+('''        if slot == CredentialSlot::Playback {
+            self.start_prerelease();''','''        if slot == CredentialSlot::Playback {
+            if std::mem::take(&mut self.flow_authorize_pending) && self.signed_in
+                && self.engine.is_none() && !self.engine_busy && !self.waiting_for_network {
+                self.authorize_playback();
+            }
+            self.start_prerelease();'''))
+edit('src/app.rs',('        let flow_native = options.restore_sign_in','        '+mark('app initialization')+'        let flow_native = options.restore_sign_in'))
+
 p=P("src/updates.rs")
 s=p.read_text()
 i=s.index("pub fn install_kept(")
@@ -1050,29 +1224,6 @@ s=s[:s.index("{",i)]+"{\n    let _ = (automatic, newest_run, arguments);\n    fa
 p.write_text(s.replace("crmne/spotifast","tlt1111/Spotiflow"))
 p=P("src/ui/settings.rs")
 s=p.read_text().replace("Downloads new releases in the background and installs them the next time Spotifast starts.","Builds stable releases locally. Restart after a successful update. Logs in ~/Library/Logs/Spotiflow.")
-p.write_text(s)
-
-
-# Reopen only the native audio route on a default-output change.
-p=P('src/soloist/native/macos.mm')
-s=p.read_text()
-s=replace(s,'    void run(Process process, Event event) {','    bool run(Process process, Event event) {')
-s=replace(s,'            check(error.load());','''            // A disconnected output may invalidate the queue before the next poll.
-            if (error.load() != noErr && output != get<AudioObjectID>(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice))
-                return true;
-            check(error.load());''')
-s=replace(s,'nextCheck = now + std::chrono::milliseconds(500);','nextCheck = now + std::chrono::milliseconds(100);')
-s=replace(s,'                auto current = get<AudioStreamBasicDescription>(tap, kAudioTapPropertyFormat);','''                if (output != get<AudioObjectID>(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice))
-                    return true;
-                auto current = get<AudioStreamBasicDescription>(tap, kAudioTapPropertyFormat);''')
-s=replace(s,'            std::this_thread::sleep_for(std::chrono::milliseconds(2));\n        }\n    }','            std::this_thread::sleep_for(std::chrono::milliseconds(2));\n        }\n        return false;\n    }')
-s=replace(s,'    Route route(context, control);\n    try {','    while (!(control(context) & 1)) {\n    Route route(context, control);\n    try {')
-s=replace(s,'        if (!(control(context) & 1)) route.run(process, event);','''        if (!(control(context) & 1) && route.run(process, event)) {
-            route.audible.store(false);
-            event(context, 2);
-            continue; // Destroy the old tap and queue, not the Soloist process.
-        }''')
-s=replace(s,'        return static_cast<int>(error);\n    }\n}\n}', '        return static_cast<int>(error);\n    }\n    }\n    return 0;\n}\n}')
 p.write_text(s)
 
 END_FILE
@@ -1119,6 +1270,7 @@ codesign --force --sign "$identity" "$app/Contents/MacOS/session-helper"
 resources="$app/Contents/Resources"
 cp "$work/Spotiflow.sh" "$resources/"
 echo "$version" > "$resources/flow-version"
+touch "$resources/flow-native"
 for key in CFBundleName CFBundleDisplayName; do
   /usr/libexec/PlistBuddy -c "Set :$key Spotiflow" "$app/Contents/Info.plist" || /usr/libexec/PlistBuddy -c "Add :$key string Spotiflow" "$app/Contents/Info.plist"
 done
