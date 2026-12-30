@@ -15,7 +15,13 @@ if [[ "$mode" == timing || "$mode" == compare ]]; then
   unset SPOTIFLOW_LIBRESPOT
   echo "Timing $mode. Use Soloist and click a few playlist tracks. Quit with Command-Q."
   SPOTIFLOW_TIMING=1 "$dest/Contents/MacOS/$exe" 2>&1 |
-    awk '/^Spotiflow ([0-9]+ ms: |direct play: |play: |selection to matching playing state: )/ {print; fflush()}' |
+    awk '/^Spotiflow ([0-9]+ ms: |direct play: |play: |selection to matching playing state: )/ {
+      if ($2 ~ /^[0-9]+$/) {
+        if (!start) start=$2
+        printf "+%.0f ms  %s\n", $2-start, substr($0,index($0,"ms: ")+4)
+      } else print
+      fflush()
+    }' |
     tee "$logs/play-$mode.log"
   exit 0
 fi
@@ -169,14 +175,15 @@ mod zero_transport {
         deadline: tokio::time::Instant,
     }
     static PIPE: Mutex<Option<mpsc::Sender<Job>>> = Mutex::const_new(None);
-    static LANES: [Mutex<()>; 6] = [const { Mutex::const_new(()) }; 6];
+    static LANES: [Mutex<()>; 7] = [const { Mutex::const_new(()) }; 7];
     fn search_lane(query:&[(&str,String)]) -> usize {
         match query.iter().find(|(k,_)| *k=="type").map(|(_,v)| v.as_str()) {
             Some("artist") => 3, Some("track") => 4, _ => 5,
         }
     }
     fn route_lane(verb:&str, path: &str) -> usize {
-        if verb=="GET" && matches!(path,"/me"|"/me/player"|"/me/player/devices"|"/me/player/queue") {return 2;}
+        if verb=="GET" && path=="/me/player/devices" { return 6; }
+        if verb=="GET" && matches!(path,"/me"|"/me/player"|"/me/player/queue") {return 2;}
         match path {
             "/me" | "/me/player" | "/me/player/devices" | "/me/player/play" |
             "/me/player/pause" | "/me/player/next" | "/me/player/previous" |
@@ -189,13 +196,13 @@ mod zero_transport {
     // One outstanding command per lane. No retries for uncertain writes.
     async fn serve(mut pipe: Pipe, mut rx: mpsc::Receiver<Job>) -> std::io::Result<()> {
         let mut replies = pipe.output.lines();
-        let mut pending: [Option<Job>;6] = std::array::from_fn(|_|None);
+        let mut pending: [Option<Job>;7] = std::array::from_fn(|_|None);
         loop {
             let next = pending.iter().flatten().map(|j| j.deadline).min();
             tokio::select! {
                 _ = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => break,
                 lane = std::future::poll_fn(|cx| {
-                    for (index,slot) in pending.iter_mut().enumerate().skip(3) {
+                    for (index,slot) in pending.iter_mut().enumerate().skip(3).take(3) {
                         if let Some(job) = slot && !job.cancelling && job.answer.poll_closed(cx).is_ready() {
                             return std::task::Poll::Ready(index);
                         }
@@ -226,7 +233,7 @@ mod zero_transport {
                 reply = replies.next_line() => {
                     let Some(mut line) = reply? else {break};
                     let lane = match line.as_bytes().first() {
-                        Some(b'0') => 0, Some(b'1') => 1, Some(b'2') => 2, Some(b'3') => 3, Some(b'4') => 4, Some(b'5') => 5, _ => break,
+                        Some(b'0') => 0, Some(b'1') => 1, Some(b'2') => 2, Some(b'3') => 3, Some(b'4') => 4, Some(b'5') => 5, Some(b'6') => 6, _ => break,
                     };
                     let Some(job) = pending[lane].take() else {break};
                     line.remove(0);
@@ -273,7 +280,7 @@ mod zero_transport {
             let mut slot = PIPE.lock().await;
             if slot.as_ref().is_none_or(|tx|tx.is_closed()) {
                 let pipe = start()?;
-                let (tx,rx) = mpsc::channel(6);
+                let (tx,rx) = mpsc::channel(7);
                 tokio::spawn(async move {let _ = serve(pipe,rx).await;});
                 *slot=Some(tx);
             }
@@ -281,7 +288,7 @@ mod zero_transport {
                 .map_err(|_|failed("dispatch"))?;
         }
         let reply = tokio::time::timeout_at(deadline,response).await.map_err(failed)?.map_err(failed)?;
-        if lane>=3 && std::env::var_os("SPOTIFLOW_TIMING").is_some() {
+        if (3..=5).contains(&lane) && std::env::var_os("SPOTIFLOW_TIMING").is_some() {
             eprintln!("Spotiflow search lane {} queued {} ms, response {} ms",lane,queued.as_millis(),began.elapsed().saturating_sub(queued).as_millis());
         }
         if path=="/me/player/play" && std::env::var_os("SPOTIFLOW_TIMING").is_some() {
@@ -305,6 +312,10 @@ mod zero_transport {
         let b=search_lane(&[("type","track".to_owned())]);
         let c=search_lane(&[("type","album".to_owned())]);
         assert_eq!((a,b,c),(3,4,5));
+        assert_eq!(route_lane("GET","/me/player/devices"),6);
+        for path in ["/me","/me/player","/me/player/queue"] {
+            assert_eq!(route_lane("GET",path),2);
+        }
         assert!(route_lane("GET","/artists/id/albums")<3);
     }
     #[test]
@@ -332,7 +343,7 @@ mod zero_transport {
                 echo 3fresh
             "#).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
             let pipe=Pipe { input:child.stdin.take().unwrap(), output:BufReader::new(child.stdout.take().unwrap()), _process:child };
-            let (tx,rx)=mpsc::channel(6);
+            let (tx,rx)=mpsc::channel(7);
             let actor=tokio::spawn(serve(pipe,rx));
             async fn send_test(tx:&mpsc::Sender<Job>,lane:usize,line:&str)->oneshot::Receiver<String>{
                 static ARTIST:Mutex<()> = Mutex::const_new(());
@@ -362,6 +373,13 @@ mod zero_transport {
         let me = tokio::time::timeout(std::time::Duration::from_secs(52),call("GET","/me",&[],None)).await.unwrap().unwrap();
         drop(browse);
         let user:super::User = serde_json::from_str(&me).expect("profile schema");
+        let id_only=call("GET","/me",&[("flow_identity","1".to_owned())],None).await.unwrap();
+        let verified:super::User=serde_json::from_str(&id_only).expect("identity schema");
+        assert_eq!(verified.id,user.id);
+        let held=LANES[2].lock().await;
+        let independent=tokio::time::timeout(std::time::Duration::from_secs(2),LANES[route_lane("GET","/me/player/devices")].lock()).await.expect("device discovery blocked by metadata");
+        drop(independent);
+        drop(held);
         assert!(!user.id.is_empty());
         let q=[("limit","2".to_owned()),("include_groups","album".to_owned())];
         let (albums,profile) = tokio::join!(
@@ -387,6 +405,7 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let output = tokio::sync::Mutex::new(tokio::io::stdout());
     let (play, commands) = tokio::sync::mpsc::channel::<String>(1);
+    let (device, devices_rx) = tokio::sync::mpsc::channel::<String>(1);
     let (poll, states) = tokio::sync::mpsc::channel::<String>(1);
     let (browse, reads) = tokio::sync::mpsc::channel::<String>(1);
     let (artist, artists) = tokio::sync::mpsc::channel::<String>(2);
@@ -397,7 +416,7 @@ pub async fn zero_serve() -> anyhow::Result<()> {
         while let Some(line) = input.next_line().await? {
             let tx = match line.as_bytes().first() {
                 Some(b'0') => &play, Some(b'1') => &browse, Some(b'2') => &poll,
-                Some(b'3') => &artist, Some(b'4') => &track, Some(b'5') => &other,
+                Some(b'3') => &artist, Some(b'4') => &track, Some(b'5') => &other, Some(b'6') => &device,
                 _ => anyhow::bail!("Invalid session lane"),
             };
             tx.send(line).await.map_err(|_|anyhow::anyhow!("Channel closed"))?;
@@ -411,7 +430,7 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     while let Some(line) = jobs.recv().await {
         // A cancel arriving after a completed reply needs no second reply.
         if line.len()==1 { continue; }
-        let searching = line.as_bytes()[0]>=b'3';
+        let searching = matches!(line.as_bytes()[0], b'3'..=b'5');
         type Request = (String, String, Vec<(String,String)>, Option<Value>);
         let (verb, path, pairs, body): Request = serde_json::from_str(&line[1..])?;
         let method = Method::from_bytes(verb.as_bytes())?;
@@ -428,10 +447,15 @@ pub async fn zero_serve() -> anyhow::Result<()> {
                 return json!({"error":"Spotatui and the selected Spotifast account differ.","code":409});
             }
             if method == Method::GET && path == "/me" {
-                // Register once in parallel with the optional profile fetch.
+                // Identity has already been checked against the live session.
+                // The observer starts while Soloist boots, and the display
+                // profile follows independently of verification.
                 // The observer's OnceCell also handles a simultaneous first play.
                 let session = live.clone();
                 tokio::spawn(async move { let _ = session.observer().await; });
+                if query_value(&query, "flow_identity") == Some("1") {
+                    return json!({"data":user_json(&live.username(), &live.country(), &Value::Null)});
+                }
             }
             if searching {
                 cache.retain(|(session,_,at,_)| at.elapsed().as_secs()<90
@@ -473,7 +497,7 @@ pub async fn zero_serve() -> anyhow::Result<()> {
     }
     Ok(())
     }
-    tokio::try_join!(dispatch,worker(commands,&output),worker(reads,&output),worker(states,&output),worker(artists,&output),worker(tracks,&output),worker(extras,&output))?;
+    tokio::try_join!(dispatch,worker(commands,&output),worker(reads,&output),worker(states,&output),worker(devices_rx,&output),worker(artists,&output),worker(tracks,&output),worker(extras,&output))?;
     Ok(())
 }
 
@@ -1329,6 +1353,99 @@ edit('src/backend.rs',('                    if let Some(soloist) = soloist && le
                         return (response, Vec::new());
                     }
                     if let Some(soloist) = soloist && let Some(response) = soloist.dispatch(&request).await {'''))
+
+# Split identity from optional profile data. Retain all account checks.
+edit("src/api/client.rs",('    pub async fn me(&self) -> Result<User> {','''    pub(crate) async fn flow_identity(&self) -> Result<User> {
+        #[cfg(test)]
+        { self.me().await }
+        #[cfg(not(test))]
+        { self.get("/me", &[("flow_identity", "1".to_owned())]).await }
+    }
+
+    pub async fn me(&self) -> Result<User> {'''))
+edit("src/backend.rs",
+('match crate::api::client::unseen(client.me()).await {','''''' + mark('checking session identity')+'                match crate::api::client::unseen(client.flow_identity()).await {'),
+('        if let Err(error) = self.api.install(source, AccountId::new(user.id.clone())) {','''        #[cfg(not(test))]
+        let flow_profile = !self.signed_in;
+        if let Err(error) = self.api.install(source, AccountId::new(user.id.clone())) {'''),
+('''        self.finish_authorization(source);
+    }
+
+    fn finish_authorization''','''        self.finish_authorization(source);
+        #[cfg(not(test))]
+        if flow_profile && self.signed_in {
+            self.dispatch(ApiRequest::Me);
+        }
+    }
+
+    fn finish_authorization'''))
+edit(d/'session.rs',('tokio::time::sleep(Duration::from_millis(50)).await;', 'tokio::time::sleep(Duration::from_millis(10)).await;'))
+# Early retries only read the helper's live Connect snapshot. Failed reads
+# keep the existing backoff and every request retains its in-flight guard.
+p=P('src/app.rs')
+s=p.read_text()
+s=replace(s,'const SOLOIST_DEVICE_RETRY: Duration = Duration::from_secs(1);','''const SOLOIST_DEVICE_RETRY: Duration = Duration::from_secs(1);
+fn flow_device_interval(age: Duration) -> Duration {
+    match age.as_millis() {
+        0..=999 => Duration::from_millis(100),
+        1000..=2999 => Duration::from_millis(250),
+        _ => SOLOIST_DEVICE_RETRY,
+    }
+}''')
+s=replace(s,'                SOLOIST_DEVICE_RETRY\n            } else {','                flow_device_interval(self.soloist_status_at.elapsed())\n            } else {')
+s=replace(s,'SOLOIST_DEVICE_RETRY.saturating_sub(at.elapsed())','flow_device_interval(self.soloist_status_at.elapsed()).saturating_sub(at.elapsed())')
+s=replace(s,'            AuthStatus::Connected { .. } => {\n                self.sign_in_url = None;', '            AuthStatus::Connected { .. } => {\n                '+mark('account verified')+'                self.sign_in_url = None;')
+s=replace(s,'            self.soloist_bound_at = Some(Instant::now());','            self.soloist_bound_at = Some(Instant::now());\n            '+mark('Soloist verified - playback ready'))
+s=replace(s,'                if ready {\n                    self.devices_fetched_at = None;', '                if ready {\n                    '+mark('Soloist signed in - checking device')+'                    self.devices_fetched_at = None;')
+s=replace(s,'    fn a_soloist_that_just_signed_in_is_looked_for_again_soon() {','''    fn zero_session_routes_startup_intervals() {
+        for (age, wait) in [(0,100),(999,100),(1000,250),(2999,250),(3000,1000),(20000,1000)] {
+            assert_eq!(flow_device_interval(Duration::from_millis(age)), Duration::from_millis(wait));
+        }
+    }
+
+    #[test]
+    fn zero_session_routes_startup_retry() {
+        a_soloist_that_just_signed_in_is_looked_for_again_soon();
+    }
+
+    #[test]
+    fn a_soloist_that_just_signed_in_is_looked_for_again_soon() {''')
+# Leave manual updates alone. Give automatic checks a bounded head start delay.
+s=replace(s,'    flow_native_trial: bool,','    flow_native_trial: bool,\n    flow_opened: Instant,')
+s=replace(s,'            flow_native_trial: flow_native,','            flow_native_trial: flow_native,\n            flow_opened: Instant::now(),')
+s=replace(s,'                .is_none_or(|at| at.elapsed() >= crate::updates::CHECK_INTERVAL)','                .map_or_else(|| self.flow_opened.elapsed() >= Duration::from_secs(12), |at| at.elapsed() >= crate::updates::CHECK_INTERVAL)')
+s=replace(s,'                    .map_or(now, |at| at + crate::updates::CHECK_INTERVAL),','                    .map_or(self.flow_opened + Duration::from_secs(12), |at| at + crate::updates::CHECK_INTERVAL),')
+p.write_text(s)
+# Only overlap read-only work. Keep the verified rollback build if it differs.
+p=P('src/soloist/mod.rs')
+s=p.read_text()
+a=s.index('        let trial = install::trial(&root).await;')
+b=s.index('        let build = match build {',a)
+lookup=s[a:b]
+lookup=replace(lookup,'        let mut build = None;', '        let mut build = None;\n        let mut current = false;')
+lookup=replace(lookup,'                build = Some(saved);','                current = pointer == "current.json";\n                build = Some(saved);')
+s=s[:a]+s[b:]
+s=replace(s,'        let root = dirs.state.join("soloist").join("builds");','')
+s=replace(s,'        let key = match key {','''        let root = dirs.state.join("soloist").join("builds");
+        '''+mark('Soloist preparation')+'''        let need_store = key.is_none();
+        let (stored, (trial, build, current)) = tokio::join!(
+            async { if need_store { Some(lease.load().await) } else { None } },
+            async {
+'''+lookup+'''                (trial, build, current)
+            }
+        );
+        let key = match key {''')
+s=replace(s,'stored_or_session_key(lease.load().await, session, &account)','stored_or_session_key(stored.expect("read when no new key"), session, &account)')
+s=replace(s,'Some((key, root, data, name, build))','Some((key, root, data, name, build, current))')
+s=replace(s,'Some((key, root, data, name, mut build))','Some((key, root, data, name, mut build, mut current))')
+s=replace(s,'        let previous = install::saved(&root, "current.json").await;', '''        // The selected current binary already passed saved() in this launch.
+        // A distinct fallback is still checked before launching a pending build.
+        let previous = if std::mem::take(&mut current) { None }
+            else { install::saved(&root, "current.json").await };''')
+s=replace(s,'    let (mut child, bond) = owned::spawn(command).await.context(Failure::NotReady)?;', '    '+mark('Soloist launch')+'    let (mut child, bond) = owned::spawn(command).await.context(Failure::NotReady)?;')
+s=replace(s,'        client.listening(Some(port));','        '+mark('Soloist control ready')+'        client.listening(Some(port));')
+s=replace(s,'const PORT_FALLBACK: Duration = Duration::from_millis(250);','const PORT_FALLBACK: Duration = Duration::from_millis(50);')
+p.write_text(s)
 
 p=P("src/updates.rs")
 s=p.read_text()
