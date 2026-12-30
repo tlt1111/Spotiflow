@@ -3,16 +3,21 @@ set -euo pipefail
 umask 077
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 mode=${1:-install}
-case "$mode" in timing|compare|librespot|install|rebuild|auto|manual|check|rollback) ;; *) exit 2;; esac
+case "$mode" in quick|timing|compare|librespot|install|rebuild|auto|manual|check|rollback) ;; *) exit 2;; esac
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 state="$HOME/Developer/Spotiflow"
 logs="$HOME/Library/Logs/Spotiflow"
 dest="$HOME/Applications/Spotiflow.app"
 mkdir -p "$state" "$logs" "$HOME/Applications"
-if [[ "$mode" == timing || "$mode" == compare ]]; then
+if [[ "$mode" == quick || "$mode" == timing || "$mode" == compare ]]; then
   exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$dest/Contents/Info.plist")
   if [[ "$mode" == compare ]]; then export SPOTIFLOW_USE_HELPER=1; else unset SPOTIFLOW_USE_HELPER; fi
-  unset SPOTIFLOW_LIBRESPOT
+  unset SPOTIFLOW_LIBRESPOT SPOTIFLOW_SINGLE_TEST
+  if [[ "$mode" == quick ]]; then
+    test -f "$dest/Contents/Resources/flow-quick" || { echo "Rebuild first."; exit 1; }
+    echo "Single-track test only. Turn shuffle off. Eligible clicks may replace the queue and will not keep playlist order. Quit and open normally to restore regular controls."
+    export SPOTIFLOW_SINGLE_TEST=1
+  fi
   if codesign --verify --deep --strict "$dest" 2>/dev/null; then
     echo "Installed app signature verified."
   else
@@ -28,10 +33,16 @@ if [[ "$mode" == timing || "$mode" == compare ]]; then
   done
   echo "Timing $mode. Use Soloist and click a few playlist tracks. Quit with Command-Q."
   SPOTIFLOW_TIMING=1 "$dest/Contents/MacOS/$exe" 2>&1 |
-    awk '/^Spotiflow ([0-9]+ ms: |direct play: |play: |selection to matching playing state: )/ {
+    awk '/^Spotiflow ([0-9]+ ms: |direct play: |local play: |play: |selection to matching playing state: )/ {
       if ($2 ~ /^[0-9]+$/) {
         if (!start) start=$2
         printf "+%.0f ms  %s\n", $2-start, substr($0,index($0,"ms: ")+4)
+        if ($4=="selected") { pick=$2; pending=1; buffering=0 }
+        if (pending && $4=="Soloist" && $5=="buffering" && !buffering) buffering=$2
+        if (pending && buffering && $4=="Soloist" && $5=="playing") {
+          printf "Selection to playing event %.0f ms (before buffering %.0f ms, buffering %.0f ms)\n", $2-pick, buffering-pick, $2-buffering
+          pending=0
+        }
       } else print
       fflush()
     }' |
@@ -1561,6 +1572,116 @@ s=replace(s,'        if !self.flow_bound(to) { return None; }','''        if !se
         }''')
 p.write_text(s)
 
+# Give explicit picks priority over new home and metadata reads for one
+# short window. Do not hold up control, state, searches or foreground albums.
+p=P('src/soloist/protocol.rs')
+s=p.read_text()
+s=replace(s,'    flow_picks: Arc<tokio::sync::Mutex<()>>,','''    flow_picks: Arc<tokio::sync::Mutex<()>>,
+    flow_priority: Arc<std::sync::Mutex<Option<std::time::Instant>>>,''')
+a='    pub(crate) async fn flow_direct(&self, request: &ApiRequest,'
+s=replace(s,a,'''    fn flow_single(request: &ApiRequest) -> Option<&str> {
+        let (_, p, shuffle) = Self::flow_pick(request)?;
+        if shuffle || p.offset_position.is_some() { return None; }
+        let uri = p.offset_uri.as_deref()?;
+        let id = uri.strip_prefix("spotify:track:")?;
+        (id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(uri)
+    }
+
+    fn flow_remaining(since: Option<std::time::Instant>, now: std::time::Instant) -> Duration {
+        since.map_or(Duration::ZERO, |start| Duration::from_millis(300)
+            .saturating_sub(now.saturating_duration_since(start)))
+    }
+
+    pub(crate) fn flow_priority_for(&self, request: &ApiRequest) -> Duration {
+        if let Some((to, _, _)) = Self::flow_pick(request) {
+            if self.flow_bound(to) {
+                *self.flow_priority.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            }
+            return Duration::ZERO;
+        }
+        if !matches!(request, ApiRequest::RecentlyPlayed { .. } | ApiRequest::TopTracks { .. }
+            | ApiRequest::TopArtists { .. } | ApiRequest::Recommendations { .. }
+            | ApiRequest::MadeForYou { .. } | ApiRequest::NewReleases { .. }
+            | ApiRequest::NewReleaseTracks { .. } | ApiRequest::PlaylistCover { .. }
+            | ApiRequest::PlaylistSample { .. }) { return Duration::ZERO; }
+        let since = *self.flow_priority.lock().unwrap_or_else(|e| e.into_inner());
+        Self::flow_remaining(since, std::time::Instant::now())
+    }
+
+'''+a)
+a='        let queued = began.elapsed();'
+s=replace(s,a,'''        // Per-launch experiment only. A local track URI has no playlist
+        // continuation. Never substitute it for shuffle, duplicates or seeks.
+        if std::env::var_os("SPOTIFLOW_SINGLE_TEST").is_some()
+            && std::env::var_os("SPOTIFLOW_TIMING").is_some()
+            && let Some(uri) = Self::flow_single(request)
+        {
+            let _serial = self.serial.lock().await;
+            let port = {
+                let ep = self.endpoint.read().unwrap_or_else(|e| e.into_inner());
+                if ep.device.as_ref().and_then(|d| d.id.as_deref()) != Some(to) { return None; }
+                ep.port?
+            };
+            let sent = std::time::Instant::now();
+            '''+mark('local single-track dispatch')+'''
+            let result = self.rpc_unlocked(port, json!({"command": "play", "uri": uri}), None)
+                .await.map(drop).map_err(failure);
+            eprintln!("Spotiflow local play: queued {} ms, request {} ms, accepted {}",
+                sent.duration_since(began).as_millis(), sent.elapsed().as_millis(), result.is_ok());
+            // An acknowledgement can be lost even after playback started.
+            // Never retry through a second path on an ambiguous failure.
+            return Some(ApiResponse::Remote { action: RemoteAction::Play, result });
+        }
+'''+a)
+a='    fn zero_session_routes_direct_pick() {'
+s=replace(s,a,'''    fn zero_session_routes_single_test() {
+        let uri = "spotify:track:0123456789012345678901";
+        let p = crate::api::PlayRequest::context("spotify:playlist:p");
+        let selected = remote_play(p.clone().starting_at_uri(uri));
+        assert_eq!(Client::flow_single(&selected), Some(uri));
+        assert_eq!(Client::flow_single(&remote_play(p.clone().starting_at_index(1))), None);
+        assert_eq!(Client::flow_single(&remote_play(p.clone().starting_at_uri("spotify:track:bad"))), None);
+        assert_eq!(Client::flow_single(&ApiRequest::ShufflePlay {
+            device_id: Some("soloist".into()), play: p.starting_at_uri(uri)
+        }), None);
+        let t = std::time::Instant::now();
+        assert_eq!(Client::flow_remaining(None, t), Duration::ZERO);
+        assert_eq!(Client::flow_remaining(Some(t), t + Duration::from_millis(190)), Duration::from_millis(110));
+        assert_eq!(Client::flow_remaining(Some(t), t + Duration::from_secs(1)), Duration::ZERO);
+    }
+
+    #[test]
+'''+a)
+p.write_text(s)
+p=P('src/backend.rs')
+s=p.read_text()
+a='        let engine = self.engine.clone();\n        let commands = self.commands.clone();\n        let mut session = self.session.subscribe();'
+s=replace(s,a,a+'''
+        let flow_delay = soloist.as_ref().map(|client| client.flow_priority_for(&request)).unwrap_or_default();''')
+a='                    if matches!(&request, ApiRequest::Remote { action: RemoteAction::Play, play: Some(_), .. } | ApiRequest::ShufflePlay { .. })\n                        && std::env::var_os("SPOTIFLOW_TIMING").is_some()'
+s=replace(s,a,'''                    if !flow_delay.is_zero() {
+                        tokio::time::sleep(flow_delay).await;
+                    }
+'''+a)
+p.write_text(s)
+p=P('src/soloist/mod.rs')
+s=p.read_text()
+s=replace(s,'        let mut pending_change = false;', '''        let mut pending_change = false;
+        let mut flow_buffering = false;''')
+a='                        if matches!(kind, "playback_state" | "playback_changed") {'
+s=replace(s,a,'''                        let mut flow_started = false;
+'''+a+'''
+                            match message["status"].as_str() {
+                                Some("buffering") => flow_buffering = true,
+                                Some("playing") => flow_started = std::mem::take(&mut flow_buffering),
+                                Some("idle" | "paused") => flow_buffering = false,
+                                _ => {}
+                            }''')
+s=replace(s,'if matches!(kind, "track_changed" | "playback_changed" |','if flow_started || matches!(kind, "track_changed" | "playback_changed" |')
+s=replace(s,'if kind == "track_changed" || changed.elapsed() >= Duration::from_millis(400) {','if flow_started || kind == "track_changed" || changed.elapsed() >= Duration::from_millis(400) {')
+s=replace(s,'            (watch.notify)(Update::Stream(Some(stream)));','            '+mark("Soloist stream format identified")+'            (watch.notify)(Update::Stream(Some(stream)));')
+p.write_text(s)
+
 p=P("src/updates.rs")
 s=p.read_text()
 i=s.index("pub fn install_kept(")
@@ -1615,7 +1736,7 @@ codesign --force --sign "$identity" "$app/Contents/MacOS/session-helper"
 resources="$app/Contents/Resources"
 cp "$work/Spotiflow.sh" "$resources/"
 echo "$version" > "$resources/flow-version"
-touch "$resources/flow-native"
+touch "$resources/flow-native" "$resources/flow-quick"
 for key in CFBundleName CFBundleDisplayName; do
   /usr/libexec/PlistBuddy -c "Set :$key Spotiflow" "$app/Contents/Info.plist" || /usr/libexec/PlistBuddy -c "Add :$key string Spotiflow" "$app/Contents/Info.plist"
 done
