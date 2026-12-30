@@ -1052,6 +1052,29 @@ p=P("src/ui/settings.rs")
 s=p.read_text().replace("Downloads new releases in the background and installs them the next time Spotifast starts.","Builds stable releases locally. Restart after a successful update. Logs in ~/Library/Logs/Spotiflow.")
 p.write_text(s)
 
+
+# Reopen only the native audio route on a default-output change.
+p=P('src/soloist/native/macos.mm')
+s=p.read_text()
+s=replace(s,'    void run(Process process, Event event) {','    bool run(Process process, Event event) {')
+s=replace(s,'            check(error.load());','''            // A disconnected output may invalidate the queue before the next poll.
+            if (error.load() != noErr && output != get<AudioObjectID>(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice))
+                return true;
+            check(error.load());''')
+s=replace(s,'nextCheck = now + std::chrono::milliseconds(500);','nextCheck = now + std::chrono::milliseconds(100);')
+s=replace(s,'                auto current = get<AudioStreamBasicDescription>(tap, kAudioTapPropertyFormat);','''                if (output != get<AudioObjectID>(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice))
+                    return true;
+                auto current = get<AudioStreamBasicDescription>(tap, kAudioTapPropertyFormat);''')
+s=replace(s,'            std::this_thread::sleep_for(std::chrono::milliseconds(2));\n        }\n    }','            std::this_thread::sleep_for(std::chrono::milliseconds(2));\n        }\n        return false;\n    }')
+s=replace(s,'    Route route(context, control);\n    try {','    while (!(control(context) & 1)) {\n    Route route(context, control);\n    try {')
+s=replace(s,'        if (!(control(context) & 1)) route.run(process, event);','''        if (!(control(context) & 1) && route.run(process, event)) {
+            route.audible.store(false);
+            event(context, 2);
+            continue; // Destroy the old tap and queue, not the Soloist process.
+        }''')
+s=replace(s,'        return static_cast<int>(error);\n    }\n}\n}', '        return static_cast<int>(error);\n    }\n    }\n    return 0;\n}\n}')
+p.write_text(s)
+
 END_FILE
 python3 "$work/change.py" "$sat" "$work"
 python3 - "$sat" <<'PY'
